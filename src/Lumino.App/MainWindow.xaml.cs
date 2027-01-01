@@ -42,19 +42,19 @@ public sealed partial class MainWindow : Window
         ("all", "Tout"),
         ("gpu", "GPU"),
         ("cm", "Carte mère"),
-        ("corsair", "Waterblock"),
+        ("corsair", "Pompe"),
         ("fans", "Ventilos"),
         ("screen", "Ambiglow"),
         ("lcd", "Image LCD"),
     ];
 
-    private static readonly Dictionary<string, (string Title, string Subtitle, string ApplyLabel)> PageMeta = new()
+    private static readonly Dictionary<string, (string Title, string ApplyLabel)> PageMeta = new()
     {
-        ["all"] = ("Tout synchroniser", "Même couleur et même effet, en même temps, sur le GPU, la carte mère, le waterblock, les ventilos et l'Ambiglow.", "Tout appliquer"),
-        ["gpu"] = ("Carte graphique", "Gigabyte RTX 5080 Blackwell (6 zones). En statique, la couleur est gravée sur la carte.", "Appliquer le GPU"),
-        ["cm"] = ("Carte mère", "ASUS Aura USB (LEDs fixes + headers ARGB). En statique, la couleur est gravée sur la carte.", "Appliquer la CM"),
-        ["corsair"] = ("Waterblock", "Pompe Corsair iCUE LINK Titan et anneau LCD. Les deux ventilateurs RX ont leur page dédiée.", "Appliquer le waterblock"),
-        ["fans"] = ("Ventilos Corsair", "Les deux ventilateurs RX ensemble. Même effet que le waterblock, couleur et luminosité indépendantes.", "Appliquer les ventilos"),
+        ["all"] = ("Tout synchroniser", "Tout appliquer"),
+        ["gpu"] = ("Carte graphique", "Appliquer le GPU"),
+        ["cm"] = ("Carte mère", "Appliquer la CM"),
+        ["corsair"] = ("Pompe", "Appliquer la pompe"),
+        ["fans"] = ("Ventilos Corsair", "Appliquer les ventilos"),
     };
 
     private sealed class NavItemRefs
@@ -88,10 +88,14 @@ public sealed partial class MainWindow : Window
     private readonly Dictionary<int, Button> _ambiBriButtons = new();
     private readonly Dictionary<int, Button> _ambiSpeedButtons = new();
     private readonly Border[] _previewBars = new Border[PreviewSegments];
+    private readonly SolidColorBrush[] _previewBrushes = new SolidColorBrush[PreviewSegments];
+    private readonly RgbColor[] _previewColors = new RgbColor[PreviewSegments];
 
     private DispatcherTimer? _previewTimer;
     private DispatcherTimer? _pollTimer;
     private DispatcherTimer? _lcdGifTimer;
+    private DispatcherTimer? _lcdScaleDebounce;
+    private DispatcherTimer? _lcdBriDebounce;
 
     private string _selectedKey = "all";
     private string _effectMode = EffectsEngine.ModeStatic;
@@ -101,7 +105,12 @@ public sealed partial class MainWindow : Window
     private bool _busy;
     private bool _updatingUi = true;
     private bool _keepaliveActive;
+    private bool _keepaliveInitialized;
+    private bool _windowClosed;
+    private bool _xamlRootHooked;
     private string _statusKind = "info";
+    private double? _liveGpuTempC;
+    private int _lcdPreviewGen;
 
     // Ambiglow OSD state
     private int? _ambiMode;
@@ -145,7 +154,7 @@ public sealed partial class MainWindow : Window
         _updatingUi = false;
         ApplyTheme(persist: false);
         SelectNav("all");
-        RefreshKeepaliveIndicator();
+        RefreshKeepaliveIndicatorAsync(forcePaint: true);
         PopulateOptionsState();
         StartTimers();
         StartFocusPipeServer();
@@ -221,6 +230,11 @@ public sealed partial class MainWindow : Window
 
     private void TitleBarGrid_Loaded(object sender, RoutedEventArgs e)
     {
+        if (!_xamlRootHooked && RootGrid.XamlRoot is not null)
+        {
+            _xamlRootHooked = true;
+            RootGrid.XamlRoot.Changed += (_, _) => UpdateTitleBarPassthroughRegions();
+        }
         UpdateTitleBarPassthroughRegions();
         DispatcherQueue.TryEnqueue(UpdateTitleBarPassthroughRegions);
     }
@@ -255,34 +269,41 @@ public sealed partial class MainWindow : Window
         var thread = new Thread(() =>
         {
             var security = HardwareHold.CreateAuthenticatedUserPipeSecurity();
-            while (!_pipeCts.IsCancellationRequested)
+            try
             {
-                try
+                while (!_pipeCts.IsCancellationRequested)
                 {
-                    using var server = NamedPipeServerStreamAcl.Create(
-                        BuildInfo.ShowWindowPipeName,
-                        PipeDirection.In,
-                        NamedPipeServerStream.MaxAllowedServerInstances,
-                        PipeTransmissionMode.Byte,
-                        PipeOptions.Asynchronous,
-                        0,
-                        0,
-                        security);
+                    try
+                    {
+                        using var server = NamedPipeServerStreamAcl.Create(
+                            BuildInfo.ShowWindowPipeName,
+                            PipeDirection.In,
+                            NamedPipeServerStream.MaxAllowedServerInstances,
+                            PipeTransmissionMode.Byte,
+                            PipeOptions.Asynchronous,
+                            0,
+                            0,
+                            security);
 
-                    server.WaitForConnectionAsync(_pipeCts.Token).GetAwaiter().GetResult();
-                    using var reader = new StreamReader(server, Encoding.UTF8);
-                    _ = reader.ReadLine();
+                        server.WaitForConnectionAsync(_pipeCts.Token).GetAwaiter().GetResult();
+                        using var reader = new StreamReader(server, Encoding.UTF8);
+                        _ = reader.ReadLine();
 
-                    DispatcherQueue.TryEnqueue(BringToForeground);
+                        DispatcherQueue.TryEnqueue(BringToForeground);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+                    catch
+                    {
+                        Thread.Sleep(250);
+                    }
                 }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
-                catch
-                {
-                    Thread.Sleep(250);
-                }
+            }
+            finally
+            {
+                try { _pipeCts.Dispose(); } catch { }
             }
         })
         {
@@ -307,10 +328,14 @@ public sealed partial class MainWindow : Window
 
     private void AppWindow_Closing(AppWindow sender, AppWindowClosingEventArgs args)
     {
-        _pipeCts.Cancel();
+        _windowClosed = true;
+        try { _pipeCts.Cancel(); } catch { }
         _previewTimer?.Stop();
         _pollTimer?.Stop();
         _lcdGifTimer?.Stop();
+        _lcdScaleDebounce?.Stop();
+        _lcdBriDebounce?.Stop();
+        _lcdPreviewFrames = [];
     }
 
     // -------------------------------------------------------------------------
@@ -395,7 +420,7 @@ public sealed partial class MainWindow : Window
             {
                 Text = "",
                 FontSize = 11.5,
-                Width = 42,
+                MinWidth = 42,
                 TextAlignment = TextAlignment.Right,
                 VerticalAlignment = VerticalAlignment.Center
             };
@@ -443,18 +468,22 @@ public sealed partial class MainWindow : Window
             };
         }
 
-        // 2. Preview Strip (24 smooth segments)
+        // 2. Preview Strip (24 smooth segments with pre-allocated mutable brushes)
         for (int i = 0; i < PreviewSegments; i++)
         {
             PreviewStripGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            var brush = new SolidColorBrush(Colors.Gray);
             var bar = new Border
             {
                 CornerRadius = new CornerRadius(4),
-                Background = new SolidColorBrush(Colors.Gray)
+                Background = brush,
+                BorderThickness = new Thickness(1),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(24, 128, 128, 128))
             };
             Grid.SetColumn(bar, i);
             PreviewStripGrid.Children.Add(bar);
             _previewBars[i] = bar;
+            _previewBrushes[i] = brush;
         }
 
         // 3. 13 Preset Swatches evenly distributed across the card width
@@ -619,6 +648,12 @@ public sealed partial class MainWindow : Window
             _ambiColorButtons[val] = btn;
         }
 
+        string[] briTooltips =
+        [
+            "Synchronisé avec « Tout » de 1 à 39 %",
+            "Synchronisé avec « Tout » de 40 à 79 %",
+            "Synchronisé avec « Tout » de 80 à 100 %",
+        ];
         for (int i = 0; i < AmbiglowController.BrightnessLevels.Length; i++)
         {
             var (val, label) = AmbiglowController.BrightnessLevels[i];
@@ -631,6 +666,8 @@ public sealed partial class MainWindow : Window
                 CornerRadius = new CornerRadius(7),
                 BorderThickness = new Thickness(1)
             };
+            if (i < briTooltips.Length)
+                ToolTipService.SetToolTip(btn, briTooltips[i]);
             int capturedVal = val;
             btn.Click += (_, _) => SetAmbiBrightnessAsync(capturedVal);
             Grid.SetColumn(btn, i);
@@ -666,14 +703,62 @@ public sealed partial class MainWindow : Window
     {
         _previewTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
         _previewTimer.Tick += (_, _) => UpdateLedPreviewStrip();
-        _previewTimer.Start();
+        UpdatePreviewTimerState();
 
         _pollTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
-        _pollTimer.Tick += (_, _) => RefreshKeepaliveIndicator();
+        _pollTimer.Tick += (_, _) => RefreshKeepaliveIndicatorAsync(forcePaint: false);
         _pollTimer.Start();
 
         _lcdGifTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(80) };
         _lcdGifTimer.Tick += LcdGifTimer_Tick;
+
+        _lcdScaleDebounce = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(160) };
+        _lcdScaleDebounce.Tick += (_, _) =>
+        {
+            _lcdScaleDebounce.Stop();
+            CommitLcdScaleChange();
+        };
+
+        _lcdBriDebounce = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(160) };
+        _lcdBriDebounce.Tick += (_, _) =>
+        {
+            _lcdBriDebounce.Stop();
+            CommitLcdBrightnessChange();
+        };
+    }
+
+    private void UpdatePreviewTimerState()
+    {
+        if (_previewTimer is null)
+            return;
+
+        bool needAnim = !_windowClosed
+            && !_optionsOpen
+            && LedEditorView.Visibility == Visibility.Visible
+            && _effectMode is not (EffectsEngine.ModeStatic or EffectsEngine.ModeTemperature);
+
+        if (needAnim)
+        {
+            if (!_previewTimer.IsEnabled)
+                _previewTimer.Start();
+        }
+        else if (_previewTimer.IsEnabled)
+        {
+            _previewTimer.Stop();
+        }
+    }
+
+    private async void RefreshLiveGpuTempAsync()
+    {
+        int? temp = await Task.Run(NvApiClient.TryReadFirstGpuTemp);
+        if (_windowClosed || !temp.HasValue)
+            return;
+
+        _liveGpuTempC = temp.Value;
+        if (_effectMode == EffectsEngine.ModeTemperature && LedEditorView.Visibility == Visibility.Visible)
+            UpdateLedPreviewStrip();
+        else if (_selectedKey == "lcd" && _lcdTempOn)
+            RebuildLcdPreviewAsync();
     }
 
     // -------------------------------------------------------------------------
@@ -749,6 +834,7 @@ public sealed partial class MainWindow : Window
         PaintLcdStateBadge();
         PaintOptionsButtons();
         PaintStatusDot();
+        UpdateLedPreviewStrip();
         UpdateTitleBarPassthroughRegions();
     }
 
@@ -798,7 +884,7 @@ public sealed partial class MainWindow : Window
                 bool active = _lcdImageOn || _lcdTempOn;
                 item.ColorDot.Fill = new SolidColorBrush(active ? accent : MutedTextColor());
                 item.ColorDot.Stroke = new SolidColorBrush(Colors.Transparent);
-                item.BadgeText.Text = _lcdTempOn ? "TEMP" : (_lcdImageOn ? "ON" : "OFF");
+                item.BadgeText.Text = _lcdTempOn ? "Temp." : (_lcdImageOn ? "Actif" : "Arrêt");
             }
             else if (item.Key == "screen")
             {
@@ -815,7 +901,7 @@ public sealed partial class MainWindow : Window
                     item.ColorDot.Fill = new SolidColorBrush(Color.FromArgb(255, rgb.R, rgb.G, rgb.B));
                 }
                 item.ColorDot.Stroke = new SolidColorBrush(_isDark ? Color.FromArgb(70, 255, 255, 255) : Color.FromArgb(70, 0, 0, 0));
-                item.BadgeText.Text = _ambiMode.HasValue ? (_ambiMode == 0 ? "OFF" : "OSD") : "OSD";
+                item.BadgeText.Text = _ambiMode.HasValue ? (_ambiMode == 0 ? "Éteint" : "Actif") : "Écran";
             }
             else if (_devices.TryGetValue(item.Key, out var dev))
             {
@@ -906,7 +992,7 @@ public sealed partial class MainWindow : Window
             AmbiUsbBadge.Background = new SolidColorBrush(NeutralControlBg());
             AmbiUsbBadge.BorderBrush = new SolidColorBrush(NeutralControlBorder());
             AmbiUsbText.Foreground = new SolidColorBrush(MutedTextColor());
-            AmbiUsbText.Text = "DisplayPort DDC";
+            AmbiUsbText.Text = "DisplayPort";
         }
     }
 
@@ -976,7 +1062,7 @@ public sealed partial class MainWindow : Window
 
         if (key == "screen")
         {
-            _lcdGifTimer?.Stop();
+            ReleaseLcdPreviewFrames();
             PaintAmbiButtons();
             if (!_ambiLoadedOnce)
                 RefreshAmbiglowOsdAsync();
@@ -984,14 +1070,29 @@ public sealed partial class MainWindow : Window
         else if (key == "lcd")
         {
             LoadLcdEditorUi();
+            if (_lcdTempOn)
+                RefreshLiveGpuTempAsync();
         }
         else
         {
-            _lcdGifTimer?.Stop();
+            ReleaseLcdPreviewFrames();
             LoadLedEditorUi();
+            if (_effectMode == EffectsEngine.ModeTemperature)
+                RefreshLiveGpuTempAsync();
         }
 
+        UpdatePreviewTimerState();
         PaintNavItems();
+    }
+
+    private void ReleaseLcdPreviewFrames()
+    {
+        _lcdGifTimer?.Stop();
+        if (_lcdPreviewFrames.Count > 0)
+        {
+            _lcdPreviewFrames = [];
+            LcdPreviewImage.Source = null;
+        }
     }
 
     private void LoadLedEditorUi()
@@ -1002,7 +1103,6 @@ public sealed partial class MainWindow : Window
             if (PageMeta.TryGetValue(_selectedKey, out var meta))
             {
                 LedTitleText.Text = meta.Title;
-                LedSubtitleText.Text = meta.Subtitle;
                 ApplyButtonText.Text = meta.ApplyLabel;
             }
 
@@ -1057,7 +1157,10 @@ public sealed partial class MainWindow : Window
     {
         _effectMode = EffectsEngine.NormalizeMode(code);
         PaintModeAndSpeedButtons();
+        UpdatePreviewTimerState();
         UpdateLedPreviewStrip();
+        if (_effectMode == EffectsEngine.ModeTemperature)
+            RefreshLiveGpuTempAsync();
     }
 
     private void SetEffectSpeed(int speed)
@@ -1073,21 +1176,42 @@ public sealed partial class MainWindow : Window
             return;
 
         var st = GetCurrentLedState();
+        var offColor = _isDark ? Color.FromArgb(255, 34, 38, 46) : Color.FromArgb(255, 224, 228, 235);
+        if (st.Brightness <= 0)
+        {
+            for (int i = 0; i < PreviewSegments; i++)
+                _previewBrushes[i].Color = offColor;
+            return;
+        }
+
         var rgb = LuminoConfig.HexToRgb(st.Hex);
         double t = _animClock.Elapsed.TotalSeconds;
-        var cols = EffectsEngine.Render(PreviewSegments, _effectMode, t, rgb, st.Brightness, _effectSpeed, tempC: 48.0);
+        // Render at full brightness to preserve hue precision, then apply perceptual gamma over the unlit LED base
+        EffectsEngine.RenderInto(_previewColors, _effectMode, t, rgb, 100, _effectSpeed, tempC: _liveGpuTempC ?? 48.0);
 
+        double briFactor = Math.Clamp(st.Brightness, 0, 100) / 100.0;
         for (int i = 0; i < PreviewSegments; i++)
         {
-            var c = cols[i];
-            if (st.Brightness <= 0)
+            var c = _previewColors[i];
+            int peak = Math.Max(c.R, Math.Max(c.G, c.B));
+            if (peak <= 0)
             {
-                _previewBars[i].Background = new SolidColorBrush(_isDark ? Color.FromArgb(255, 34, 38, 46) : Color.FromArgb(255, 224, 228, 235));
+                _previewBrushes[i].Color = offColor;
+                continue;
             }
-            else
-            {
-                _previewBars[i].Background = new SolidColorBrush(Color.FromArgb(255, c.R, c.G, c.B));
-            }
+
+            double invPeak = 255.0 / peak;
+            double hr = c.R * invPeak;
+            double hg = c.G * invPeak;
+            double hb = c.B * invPeak;
+
+            double intensity = (peak / 255.0) * briFactor;
+            double vis = Math.Pow(intensity, 0.42);
+
+            byte r = (byte)Math.Clamp((int)Math.Round(offColor.R + (hr - offColor.R) * vis), 0, 255);
+            byte g = (byte)Math.Clamp((int)Math.Round(offColor.G + (hg - offColor.G) * vis), 0, 255);
+            byte b = (byte)Math.Clamp((int)Math.Round(offColor.B + (hb - offColor.B) * vis), 0, 255);
+            _previewBrushes[i].Color = Color.FromArgb(255, r, g, b);
         }
     }
 
@@ -1155,17 +1279,34 @@ public sealed partial class MainWindow : Window
             return key == "all"
                 ? LuminoController.ApplyAll(rgb, bri, mode, speed)
                 : LuminoController.ApplySingleDevice(key, rgb, bri, mode, speed);
-        }, res =>
+        }, _ =>
         {
-            if (key == "all" && res.Ok)
+            if (key == "all")
             {
+                string appliedHex = rgb.ToHex();
                 foreach (var k in new[] { "gpu", "cm", "corsair", "fans", "screen" })
                 {
-                    _devices[k].Hex = rgb.ToHex();
+                    _devices[k].Hex = appliedHex;
                     _devices[k].Brightness = bri;
                 }
+
+                if (bri <= 0)
+                {
+                    _ambiMode = 0;
+                }
+                else
+                {
+                    _ambiBri = AmbiglowController.BrightnessLevelFromPercent(bri);
+                    int? idx = AmbiglowController.IndexForHex(appliedHex);
+                    if (idx.HasValue)
+                    {
+                        _ambiMode = AmbiglowController.StaticMode;
+                        _ambiColor = idx.Value;
+                    }
+                }
+                PaintAmbiButtons();
             }
-            RefreshKeepaliveIndicator();
+            RefreshKeepaliveIndicatorAsync(forcePaint: true);
             PaintNavItems();
         });
     }
@@ -1190,7 +1331,7 @@ public sealed partial class MainWindow : Window
             {
                 st.Brightness = 0;
                 LoadLedEditorUi();
-                RefreshKeepaliveIndicator();
+                RefreshKeepaliveIndicatorAsync(forcePaint: true);
                 PaintNavItems();
             });
     }
@@ -1211,9 +1352,11 @@ public sealed partial class MainWindow : Window
             {
                 foreach (var d in _devices.Values)
                     d.Brightness = 0;
+                _ambiMode = 0;
+                PaintAmbiButtons();
                 if (_selectedKey is not ("screen" or "lcd"))
                     LoadLedEditorUi();
-                RefreshKeepaliveIndicator();
+                RefreshKeepaliveIndicatorAsync(forcePaint: true);
                 PaintNavItems();
             });
     }
@@ -1227,7 +1370,7 @@ public sealed partial class MainWindow : Window
     private void RefreshAmbiglowOsdAsync()
     {
         _ambiLoadedOnce = true;
-        RunBusyWithDataAsync("Lecture de l'état Ambiglow (DisplayPort DDC)…", () =>
+        RunBusyWithDataAsync("Lecture de l'état Ambiglow (DisplayPort)…", () =>
         {
             var state = AmbiglowController.ReadAllOsd();
             return (state, state.Mode.HasValue
@@ -1358,9 +1501,9 @@ public sealed partial class MainWindow : Window
             LcdBriSlider.Value = _lcdBrightness;
             LcdBriValueText.Text = $"{_lcdBrightness} %";
             LcdTempToggle.IsOn = _lcdTempOn;
-            LcdFileNameText.Text = string.IsNullOrWhiteSpace(_lcdImagePath)
-                ? "Aucun fichier sélectionné"
-                : Path.GetFileName(_lcdImagePath);
+            ToolTipService.SetToolTip(LcdPreviewBezel, string.IsNullOrWhiteSpace(_lcdImagePath)
+                ? null
+                : Path.GetFileName(_lcdImagePath));
         }
         finally
         {
@@ -1391,7 +1534,7 @@ public sealed partial class MainWindow : Window
                 return;
 
             _lcdImagePath = file.Path;
-            LcdFileNameText.Text = Path.GetFileName(_lcdImagePath);
+            ToolTipService.SetToolTip(LcdPreviewBezel, Path.GetFileName(_lcdImagePath));
             RebuildLcdPreviewAsync();
         }
         catch (Exception ex)
@@ -1406,15 +1549,24 @@ public sealed partial class MainWindow : Window
             return;
         _lcdImageScale = (int)Math.Round(e.NewValue);
         LcdScaleValueText.Text = $"{_lcdImageScale} %";
+        if (_lcdScaleDebounce is not null)
+        {
+            _lcdScaleDebounce.Stop();
+            _lcdScaleDebounce.Start();
+        }
     }
 
-    private void LcdScaleSlider_Commit(object sender, PointerRoutedEventArgs e)
+    private void CommitLcdScaleChange()
     {
         RebuildLcdPreviewAsync();
         if (_lcdImageOn && !string.IsNullOrWhiteSpace(_lcdImagePath))
         {
-            LuminoConfig.Patch(cfg => cfg["lcd_image_scale"] = _lcdImageScale);
-            KeepaliveWorker.NotifyConfigChanged();
+            int scale = _lcdImageScale;
+            _ = Task.Run(() =>
+            {
+                LuminoConfig.Patch(cfg => cfg["lcd_image_scale"] = scale);
+                KeepaliveWorker.NotifyConfigChanged();
+            });
         }
     }
 
@@ -1424,12 +1576,21 @@ public sealed partial class MainWindow : Window
             return;
         _lcdBrightness = (int)Math.Round(e.NewValue);
         LcdBriValueText.Text = $"{_lcdBrightness} %";
+        if (_lcdBriDebounce is not null)
+        {
+            _lcdBriDebounce.Stop();
+            _lcdBriDebounce.Start();
+        }
     }
 
-    private void LcdBriSlider_Commit(object sender, PointerRoutedEventArgs e)
+    private void CommitLcdBrightnessChange()
     {
-        LuminoConfig.Patch(cfg => cfg["lcd_brightness"] = _lcdBrightness);
-        KeepaliveWorker.NotifyConfigChanged();
+        int bri = _lcdBrightness;
+        _ = Task.Run(() =>
+        {
+            LuminoConfig.Patch(cfg => cfg["lcd_brightness"] = bri);
+            KeepaliveWorker.NotifyConfigChanged();
+        });
     }
 
     private void LcdApplyButton_Click(object sender, RoutedEventArgs e)
@@ -1458,7 +1619,7 @@ public sealed partial class MainWindow : Window
                     OptLcdTempToggle.IsOn = false;
                     _updatingUi = false;
                 }
-                RefreshKeepaliveIndicator();
+                RefreshKeepaliveIndicatorAsync(forcePaint: true);
                 PaintLcdStateBadge();
                 PaintNavItems();
             });
@@ -1514,11 +1675,15 @@ public sealed partial class MainWindow : Window
                 LcdTempToggle.IsOn = _lcdTempOn;
                 OptLcdTempToggle.IsOn = _lcdTempOn;
                 _updatingUi = false;
-                RefreshKeepaliveIndicator();
+                RefreshKeepaliveIndicatorAsync(forcePaint: true);
                 PaintLcdStateBadge();
                 PaintNavItems();
                 if (_selectedKey == "lcd")
+                {
+                    if (_lcdTempOn)
+                        RefreshLiveGpuTempAsync();
                     RebuildLcdPreviewAsync();
+                }
             });
     }
 
@@ -1526,9 +1691,11 @@ public sealed partial class MainWindow : Window
     {
         _lcdGifTimer?.Stop();
 
+        int gen = ++_lcdPreviewGen;
         bool showTemp = _lcdTempOn;
         string path = _lcdImagePath;
         int scale = _lcdImageScale;
+        double previewTemp = _liveGpuTempC ?? 44.0;
 
         var frames = await Task.Run(() =>
         {
@@ -1537,7 +1704,7 @@ public sealed partial class MainWindow : Window
             {
                 if (showTemp)
                 {
-                    byte[] jpeg = CorsairLcdScreen.RenderTempJpeg(44, LcdPreviewPx);
+                    byte[] jpeg = CorsairLcdScreen.RenderTempJpeg(previewTemp, LcdPreviewPx);
                     using var ms = new MemoryStream(jpeg);
                     using var bmp = new Bitmap(ms);
                     result.Add((BitmapToBgra(bmp), 0));
@@ -1547,7 +1714,8 @@ public sealed partial class MainWindow : Window
                 if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
                     return result;
 
-                using var img = System.Drawing.Image.FromFile(path);
+                using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var img = System.Drawing.Image.FromStream(fs, useEmbeddedColorManagement: false, validateImageData: false);
                 var dim = new FrameDimension(img.FrameDimensionsList[0]);
                 int count = Math.Max(1, img.GetFrameCount(dim));
                 bool animated = count > 1 && img.RawFormat.Equals(ImageFormat.Gif);
@@ -1561,6 +1729,9 @@ public sealed partial class MainWindow : Window
                 int maxPreviewFrames = Math.Min(count, 120);
                 for (int i = 0; i < maxPreviewFrames; i++)
                 {
+                    if (Volatile.Read(ref _lcdPreviewGen) != gen)
+                        return result;
+
                     if (animated)
                         img.SelectActiveFrame(dim, i);
                     int durMs = 100;
@@ -1581,6 +1752,9 @@ public sealed partial class MainWindow : Window
             }
             return result;
         });
+
+        if (_windowClosed || gen != _lcdPreviewGen || _selectedKey != "lcd")
+            return;
 
         _lcdPreviewFrames = frames;
         _lcdPreviewFrameIndex = 0;
@@ -1672,6 +1846,7 @@ public sealed partial class MainWindow : Window
         MainWorkspace.Visibility = open ? Visibility.Collapsed : Visibility.Visible;
         if (open)
             PopulateOptionsState();
+        UpdatePreviewTimerState();
         PaintOptionsButtons();
     }
 
@@ -1684,7 +1859,7 @@ public sealed partial class MainWindow : Window
             OptLcdTempToggle.IsOn = _lcdTempOn;
             OptStorageModeText.Text = AppPaths.IsPortable
                 ? "Mode portable (configuration locale)"
-                : "Mode installé (données dans AppData)";
+                : "Mode installé (données utilisateur locales)";
             OptDataPathText.Text = AppPaths.DataDir;
             OptLogText.Text = LuminoLogger.ReadTail(80);
         }
@@ -1692,7 +1867,7 @@ public sealed partial class MainWindow : Window
         {
             _updatingUi = false;
         }
-        RefreshKeepaliveIndicator();
+        RefreshKeepaliveIndicatorAsync(forcePaint: true);
         PaintOptionsButtons();
     }
 
@@ -1722,7 +1897,7 @@ public sealed partial class MainWindow : Window
             return ok
                 ? new OperationResult(true, "Processus de fond démarré.")
                 : new OperationResult(false, "Impossible de démarrer le processus de fond.");
-        }, _ => RefreshKeepaliveIndicator());
+        }, _ => RefreshKeepaliveIndicatorAsync(forcePaint: true));
     }
 
     private void OptStopKeepaliveButton_Click(object sender, RoutedEventArgs e)
@@ -1733,7 +1908,7 @@ public sealed partial class MainWindow : Window
             return new OperationResult(true, stopped
                 ? "Processus de fond arrêté (GPU et carte mère revenus au statique)."
                 : "Le processus de fond était déjà arrêté.");
-        }, _ => RefreshKeepaliveIndicator());
+        }, _ => RefreshKeepaliveIndicatorAsync(forcePaint: true));
     }
 
     private void OptThemeLightBtn_Click(object sender, RoutedEventArgs e)
@@ -1763,12 +1938,31 @@ public sealed partial class MainWindow : Window
         OptLogText.Text = LuminoLogger.ReadTail(80);
     }
 
+    private void OptClearLogButton_Click(object sender, RoutedEventArgs e)
+    {
+        LuminoLogger.Clear();
+        OptLogText.Text = LuminoLogger.ReadTail(80);
+        SetStatus("Journal effacé.", "ok");
+    }
+
     private void RootGrid_KeyDown(object sender, KeyRoutedEventArgs e)
     {
         if (e.Key == VirtualKey.Escape && _optionsOpen)
         {
             SetOptionsOpen(false);
             e.Handled = true;
+            return;
+        }
+
+        if (!_optionsOpen && !_busy && LedEditorView.Visibility == Visibility.Visible)
+        {
+            var ctrl = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control);
+            bool ctrlDown = ctrl.HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+            if (ctrlDown && (e.Key == VirtualKey.S || e.Key == VirtualKey.Enter))
+            {
+                ApplyButton_Click(this, new RoutedEventArgs());
+                e.Handled = true;
+            }
         }
     }
 
@@ -1776,15 +1970,25 @@ public sealed partial class MainWindow : Window
     // Status & Busy Helpers
     // -------------------------------------------------------------------------
 
-    private void RefreshKeepaliveIndicator()
+    private async void RefreshKeepaliveIndicatorAsync(bool forcePaint = false)
     {
-        _keepaliveActive = KeepaliveWorker.IsRunning();
-        PaintKeepaliveBadge();
-        OptKeepaliveStatusText.Text = _keepaliveActive
-            ? "État : actif (maintient le Hub LINK, les effets synchronisés et le LCD)"
-            : "État : arrêté";
-        OptStartKeepaliveButton.IsEnabled = !_keepaliveActive && !_busy;
-        OptStopKeepaliveButton.IsEnabled = _keepaliveActive && !_busy;
+        bool running = await Task.Run(KeepaliveWorker.IsRunning);
+        if (_windowClosed)
+            return;
+
+        bool changed = !_keepaliveInitialized || running != _keepaliveActive;
+        _keepaliveActive = running;
+        _keepaliveInitialized = true;
+
+        if (changed || forcePaint)
+        {
+            PaintKeepaliveBadge();
+            OptKeepaliveStatusText.Text = _keepaliveActive
+                ? "État : actif (maintient le boîtier iCUE LINK, les effets synchronisés et le LCD)"
+                : "État : arrêté";
+            OptStartKeepaliveButton.IsEnabled = !_keepaliveActive && !_busy;
+            OptStopKeepaliveButton.IsEnabled = _keepaliveActive && !_busy;
+        }
     }
 
     private void SetStatus(string message, string kind = "info")
@@ -1803,9 +2007,19 @@ public sealed partial class MainWindow : Window
         ApplyButton.IsEnabled = !busy;
         DeviceOffButton.IsEnabled = !busy;
         AllOffButton.IsEnabled = !busy;
+        PickColorButton.IsEnabled = !busy;
+        HexInputBox.IsEnabled = !busy;
+        BrightnessSlider.IsEnabled = !busy;
+        LcdPickFileButton.IsEnabled = !busy;
+        LcdScaleSlider.IsEnabled = !busy;
+        LcdBriSlider.IsEnabled = !busy;
         LcdApplyButton.IsEnabled = !busy;
         LcdRestoreButton.IsEnabled = !busy;
+        LcdTempToggle.IsEnabled = !busy;
+        OptLcdTempToggle.IsEnabled = !busy;
         AmbiRefreshButton.IsEnabled = !busy;
+        OptStartKeepaliveButton.IsEnabled = !_keepaliveActive && !busy;
+        OptStopKeepaliveButton.IsEnabled = _keepaliveActive && !busy;
         PaintModeAndSpeedButtons();
         PaintAmbiButtons();
 

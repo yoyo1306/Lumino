@@ -65,7 +65,7 @@ public static class BootRunner
             return 0;
         }
 
-        if (cfg.ContainsKey("r"))
+        if (cfg.ContainsKey("r") && cfg.ContainsKey("g") && cfg.ContainsKey("b"))
             BootGpu(cfg, tries);
 
         var cmLast = LuminoConfig.GetObject(cfg, "cm_last");
@@ -74,22 +74,7 @@ public static class BootRunner
 
         var glow = LuminoConfig.GetObject(cfg, "ambiglow_last");
         if (glow is not null && glow.ContainsKey("r"))
-        {
-            try
-            {
-                using var _ = HardwareHold.Acquire();
-                byte r = (byte)Math.Clamp(LuminoConfig.GetInt(glow, "r"), 0, 255);
-                byte g = (byte)Math.Clamp(LuminoConfig.GetInt(glow, "g"), 0, 255);
-                byte b = (byte)Math.Clamp(LuminoConfig.GetInt(glow, "b"), 0, 255);
-                int bri = Math.Clamp(LuminoConfig.GetInt(glow, "brightness", 100), 0, 100);
-                AmbiglowController.ApplyUsbColor(r, g, b, bri);
-                LuminoLogger.Log($"BOOT ambiglow r={r} g={g} b={b} bri={bri}");
-            }
-            catch (Exception ex)
-            {
-                LuminoLogger.Log($"BOOT ambiglow erreur: {ex.Message}");
-            }
-        }
+            BootAmbiglow(glow);
 
         var coLast = LuminoConfig.GetObject(cfg, "corsair_last");
         bool hasLcd = LuminoConfig.GetBool(cfg, "lcd_image_on") || LuminoConfig.GetBool(cfg, "lcd_temp");
@@ -127,11 +112,11 @@ public static class BootRunner
             try
             {
                 using var _ = HardwareHold.Acquire();
-                var nv = new NvApiClient();
+                using var nv = new NvApiClient();
                 nv.Initialize();
                 var gpus = nv.EnumGpus();
                 if (gpus.Length == 0)
-                    throw new InvalidOperationException("Aucun GPU NVIDIA (driver pas prêt ?)");
+                    throw new InvalidOperationException("Aucun GPU NVIDIA (pilote pas prêt ?)");
 
                 var (ok, detail) = BlackwellGpu.Probe(nv, gpus[0], port: 1);
                 if (!ok)
@@ -145,11 +130,70 @@ public static class BootRunner
             {
                 lastErr = ex;
                 LuminoLogger.Log($"BOOT gpu essai {attempt}/{tries} erreur: {ex.Message}");
-                Thread.Sleep(5000);
+                if (attempt < tries)
+                    Thread.Sleep(5000);
             }
         }
 
         LuminoLogger.Log($"BOOT gpu erreur definitive: {lastErr?.Message}");
+    }
+
+    private static void BootAmbiglow(JsonObject glow)
+    {
+        var block = LuminoConfig.ReadBlockColor(glow, legacyScaled: true);
+        if (block is null)
+            return;
+
+        string hx = block.Color.ToHex();
+        int bri = block.Brightness;
+        int? screenIdx = AmbiglowController.IndexForHex(hx);
+
+        try
+        {
+            if (bri <= 0)
+            {
+                AmbiglowController.SetLightMode(0);
+                LuminoLogger.Log("BOOT ambiglow éteint (DisplayPort DDC)");
+                return;
+            }
+
+            if (screenIdx.HasValue)
+            {
+                int ambiBri = AmbiglowController.BrightnessLevelFromPercent(bri);
+                AmbiglowController.SetStaticColor(screenIdx.Value, ambiBri);
+                LuminoLogger.Log($"BOOT ambiglow couleur {screenIdx.Value} {hx} lum={ambiBri} (DisplayPort DDC)");
+                return;
+            }
+
+            try
+            {
+                using var _ = HardwareHold.Acquire();
+                AmbiglowController.ApplyUsbColor(block.Color.R, block.Color.G, block.Color.B, bri);
+                LuminoLogger.Log($"BOOT ambiglow USB r={block.Color.R} g={block.Color.G} b={block.Color.B} bri={bri}");
+            }
+            catch (AmbiglowDeviceNotFoundException)
+            {
+                try
+                {
+                    int ambiBri = AmbiglowController.BrightnessLevelFromPercent(bri);
+                    AmbiglowController.SetBrightness(ambiBri);
+                    LuminoLogger.Log($"BOOT ambiglow DisplayPort lum={ambiBri}");
+                }
+                catch
+                {
+                    LuminoLogger.Log("BOOT ambiglow USB non connecté (ignoré)");
+                }
+            }
+        }
+        catch (AmbiglowDeviceNotFoundException)
+        {
+            // Custom color without USB ENE cable connected: not an error on DisplayPort-only setups
+            LuminoLogger.Log("BOOT ambiglow USB non connecté (ignoré)");
+        }
+        catch (Exception ex)
+        {
+            LuminoLogger.Log($"BOOT ambiglow erreur: {ex.Message}");
+        }
     }
 
     private static void BootAura(string key, JsonObject last, int tries)
@@ -184,7 +228,8 @@ public static class BootRunner
             {
                 lastErr = ex;
                 LuminoLogger.Log($"BOOT {key} essai {attempt}/{tries} erreur: {ex.Message}");
-                Thread.Sleep(5000);
+                if (attempt < tries)
+                    Thread.Sleep(5000);
             }
         }
 

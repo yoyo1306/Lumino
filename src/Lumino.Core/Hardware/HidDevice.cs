@@ -21,12 +21,17 @@ public sealed record HidDeviceInfo(
 /// - Output report padding to OutputReportByteLength
 /// - HidD_SetFeature support for feature reports
 /// </summary>
-public sealed class HidDevice : IDisposable
+public sealed unsafe class HidDevice : IDisposable
 {
+    private readonly object _ioLock = new();
     private SafeFileHandle? _handle;
+    private ManualResetEvent? _ioEvent;
     private readonly ushort _inputLen;
     private readonly ushort _outputLen;
     private readonly ushort _featureLen;
+    private readonly byte[]? _writeBuf;
+    private readonly byte[]? _readBuf;
+    private readonly byte[]? _featureBuf;
 
     public string DevicePath { get; }
     public ushort VendorId { get; }
@@ -35,12 +40,16 @@ public sealed class HidDevice : IDisposable
     private HidDevice(SafeFileHandle handle, HidDeviceInfo info)
     {
         _handle = handle;
+        _ioEvent = new ManualResetEvent(false);
         DevicePath = info.Path;
         VendorId = info.VendorId;
         ProductId = info.ProductId;
         _inputLen = info.InputReportByteLength;
         _outputLen = info.OutputReportByteLength;
         _featureLen = info.FeatureReportByteLength;
+        _writeBuf = _outputLen > 0 ? new byte[_outputLen] : null;
+        _readBuf = _inputLen > 0 ? new byte[_inputLen] : null;
+        _featureBuf = _featureLen > 0 ? new byte[_featureLen] : null;
     }
 
     public static List<HidDeviceInfo> Enumerate(ushort vendorId = 0, ushort productId = 0)
@@ -223,99 +232,155 @@ public sealed class HidDevice : IDisposable
 
     public int Write(byte[] data, int timeoutMs = 1000)
     {
-        ObjectDisposedException.ThrowIf(_handle is null || _handle.IsClosed, this);
-
-        int sendLen = _outputLen > 0 ? Math.Max(_outputLen, data.Length) : data.Length;
-        byte[] buf = sendLen == data.Length ? data : new byte[sendLen];
-        if (buf != data)
-            Buffer.BlockCopy(data, 0, buf, 0, data.Length);
-
-        using var evt = new ManualResetEvent(false);
-        var ov = new NativeOverlapped { EventHandle = evt.SafeWaitHandle.DangerousGetHandle() };
-
-        bool ok = WriteFile(_handle, buf, (uint)buf.Length, out uint written, ref ov);
-        if (!ok)
+        lock (_ioLock)
         {
-            int err = Marshal.GetLastWin32Error();
-            if (err != ERROR_IO_PENDING)
-                throw new IOException($"WriteFile HID échoué ({err})");
+            ObjectDisposedException.ThrowIf(_handle is null || _handle.IsClosed || _ioEvent is null, this);
 
-            if (!evt.WaitOne(timeoutMs))
+            int sendLen = _outputLen > 0 ? Math.Max(_outputLen, data.Length) : data.Length;
+            byte[] buf;
+            if (sendLen == data.Length)
             {
-                CancelIo(_handle);
-                GetOverlappedResult(_handle, ref ov, out _, true);
-                throw new IOException("Timeout WriteFile HID");
+                buf = data;
+            }
+            else if (_writeBuf is not null && sendLen == _writeBuf.Length)
+            {
+                buf = _writeBuf;
+                Buffer.BlockCopy(data, 0, buf, 0, data.Length);
+                if (data.Length < buf.Length)
+                    Array.Clear(buf, data.Length, buf.Length - data.Length);
+            }
+            else
+            {
+                buf = new byte[sendLen];
+                Buffer.BlockCopy(data, 0, buf, 0, data.Length);
             }
 
-            if (!GetOverlappedResult(_handle, ref ov, out written, false))
-                throw new IOException($"GetOverlappedResult WriteFile HID échoué ({Marshal.GetLastWin32Error()})");
-        }
+            _ioEvent.Reset();
+            NativeOverlapped ov = default;
+            ov.EventHandle = _ioEvent.SafeWaitHandle.DangerousGetHandle();
+            NativeOverlapped* pOv = &ov;
 
-        // Match hidapi: if padded to OutputReportByteLength, report original requested length
-        return written == buf.Length ? data.Length : (int)written;
+            uint written;
+            fixed (byte* pBuf = buf)
+            {
+                bool ok = WriteFile(_handle, pBuf, (uint)buf.Length, out written, pOv);
+                if (!ok)
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    if (err != ERROR_IO_PENDING)
+                        throw new IOException($"WriteFile HID échoué ({err})");
+
+                    if (!_ioEvent.WaitOne(timeoutMs))
+                    {
+                        CancelIoEx(_handle, pOv);
+                        GetOverlappedResult(_handle, pOv, out _, true);
+                        throw new IOException("Délai d'écriture HID dépassé");
+                    }
+
+                    if (!GetOverlappedResult(_handle, pOv, out written, false))
+                        throw new IOException($"GetOverlappedResult WriteFile HID échoué ({Marshal.GetLastWin32Error()})");
+                }
+            }
+
+            // Match hidapi: if padded to OutputReportByteLength, report original requested length
+            return written == buf.Length ? data.Length : (int)written;
+        }
     }
 
     public byte[] Read(int maxLength, int timeoutMs = 1000)
     {
-        ObjectDisposedException.ThrowIf(_handle is null || _handle.IsClosed, this);
-
-        int readBufLen = _inputLen > 0 ? _inputLen : maxLength;
-        byte[] raw = new byte[readBufLen];
-
-        using var evt = new ManualResetEvent(false);
-        var ov = new NativeOverlapped { EventHandle = evt.SafeWaitHandle.DangerousGetHandle() };
-
-        bool ok = ReadFile(_handle, raw, (uint)raw.Length, out uint bytesRead, ref ov);
-        if (!ok)
+        lock (_ioLock)
         {
-            int err = Marshal.GetLastWin32Error();
-            if (err != ERROR_IO_PENDING)
-                throw new IOException($"ReadFile HID échoué ({err})");
+            ObjectDisposedException.ThrowIf(_handle is null || _handle.IsClosed || _ioEvent is null, this);
 
-            if (!evt.WaitOne(timeoutMs))
+            int readBufLen = _inputLen > 0 ? _inputLen : maxLength;
+            byte[] raw = (_readBuf is not null && readBufLen == _readBuf.Length)
+                ? _readBuf
+                : new byte[readBufLen];
+
+            _ioEvent.Reset();
+            NativeOverlapped ov = default;
+            ov.EventHandle = _ioEvent.SafeWaitHandle.DangerousGetHandle();
+            NativeOverlapped* pOv = &ov;
+
+            uint bytesRead;
+            fixed (byte* pRaw = raw)
             {
-                CancelIo(_handle);
-                GetOverlappedResult(_handle, ref ov, out _, true);
+                bool ok = ReadFile(_handle, pRaw, (uint)raw.Length, out bytesRead, pOv);
+                if (!ok)
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    if (err != ERROR_IO_PENDING)
+                        throw new IOException($"ReadFile HID échoué ({err})");
+
+                    if (!_ioEvent.WaitOne(timeoutMs))
+                    {
+                        CancelIoEx(_handle, pOv);
+                        GetOverlappedResult(_handle, pOv, out _, true);
+                        return [];
+                    }
+
+                    if (!GetOverlappedResult(_handle, pOv, out bytesRead, false))
+                    {
+                        int ovErr = Marshal.GetLastWin32Error();
+                        if (ovErr == ERROR_OPERATION_ABORTED)
+                            return [];
+                        throw new IOException($"GetOverlappedResult ReadFile HID échoué ({ovErr})");
+                    }
+                }
+            }
+
+            if (bytesRead == 0)
                 return [];
-            }
 
-            if (!GetOverlappedResult(_handle, ref ov, out bytesRead, false))
-            {
-                int ovErr = Marshal.GetLastWin32Error();
-                if (ovErr == ERROR_OPERATION_ABORTED)
-                    return [];
-                throw new IOException($"GetOverlappedResult ReadFile HID échoué ({ovErr})");
-            }
+            // Exact hidapi Windows behavior: strip leading 0x00 report ID when unnumbered reports are used
+            int start = raw[0] == 0x00 ? 1 : 0;
+            int avail = Math.Max(0, (int)bytesRead - start);
+            int copyLen = Math.Min(maxLength, avail);
+            var result = new byte[copyLen];
+            Buffer.BlockCopy(raw, start, result, 0, copyLen);
+            return result;
         }
-
-        if (bytesRead == 0)
-            return [];
-
-        // Exact hidapi Windows behavior: strip leading 0x00 report ID when unnumbered reports are used
-        int start = raw[0] == 0x00 ? 1 : 0;
-        int avail = Math.Max(0, (int)bytesRead - start);
-        int copyLen = Math.Min(maxLength, avail);
-        var result = new byte[copyLen];
-        Buffer.BlockCopy(raw, start, result, 0, copyLen);
-        return result;
     }
 
     public bool SendFeatureReport(byte[] data)
     {
-        ObjectDisposedException.ThrowIf(_handle is null || _handle.IsClosed, this);
+        lock (_ioLock)
+        {
+            ObjectDisposedException.ThrowIf(_handle is null || _handle.IsClosed, this);
 
-        int featLen = _featureLen > 0 ? Math.Max(_featureLen, data.Length) : data.Length;
-        byte[] buf = featLen == data.Length ? data : new byte[featLen];
-        if (buf != data)
-            Buffer.BlockCopy(data, 0, buf, 0, data.Length);
+            int featLen = _featureLen > 0 ? Math.Max(_featureLen, data.Length) : data.Length;
+            byte[] buf;
+            if (featLen == data.Length)
+            {
+                buf = data;
+            }
+            else if (_featureBuf is not null && featLen == _featureBuf.Length)
+            {
+                buf = _featureBuf;
+                Buffer.BlockCopy(data, 0, buf, 0, data.Length);
+                if (data.Length < buf.Length)
+                    Array.Clear(buf, data.Length, buf.Length - data.Length);
+            }
+            else
+            {
+                buf = new byte[featLen];
+                Buffer.BlockCopy(data, 0, buf, 0, data.Length);
+            }
 
-        return HidD_SetFeature(_handle, buf, (uint)buf.Length);
+            return HidD_SetFeature(_handle, buf, (uint)buf.Length);
+        }
     }
 
     public void Dispose()
     {
-        _handle?.Dispose();
-        _handle = null;
+        lock (_ioLock)
+        {
+            _handle?.Dispose();
+            _handle = null;
+            _ioEvent?.Dispose();
+            _ioEvent = null;
+        }
     }
 
     private const uint DIGCF_PRESENT = 0x02;
@@ -429,26 +494,26 @@ public sealed class HidDevice : IDisposable
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool WriteFile(
         SafeFileHandle hFile,
-        byte[] lpBuffer,
+        byte* lpBuffer,
         uint nNumberOfBytesToWrite,
         out uint lpNumberOfBytesWritten,
-        ref NativeOverlapped lpOverlapped);
+        NativeOverlapped* lpOverlapped);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool ReadFile(
         SafeFileHandle hFile,
-        byte[] lpBuffer,
+        byte* lpBuffer,
         uint nNumberOfBytesToRead,
         out uint lpNumberOfBytesRead,
-        ref NativeOverlapped lpOverlapped);
+        NativeOverlapped* lpOverlapped);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool GetOverlappedResult(
         SafeFileHandle hFile,
-        ref NativeOverlapped lpOverlapped,
+        NativeOverlapped* lpOverlapped,
         out uint lpNumberOfBytesTransferred,
         bool bWait);
 
     [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool CancelIo(SafeFileHandle hFile);
+    private static extern bool CancelIoEx(SafeFileHandle hFile, NativeOverlapped* lpOverlapped);
 }

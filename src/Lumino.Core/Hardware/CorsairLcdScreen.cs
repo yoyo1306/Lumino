@@ -21,6 +21,7 @@ public sealed class CorsairLcdScreen : IDisposable
     private const int PropertyTagFrameDelay = 0x5100;
 
     private readonly HidDevice _dev;
+    private readonly byte[] _txPacket = new byte[PacketSize];
     public ushort ProductId { get; }
 
     public CorsairLcdScreen()
@@ -85,7 +86,7 @@ public sealed class CorsairLcdScreen : IDisposable
         pkt[0] = 0x03;
         Buffer.BlockCopy(payload, 0, pkt, 1, Math.Min(payload.Length, 31));
         if (!_dev.SendFeatureReport(pkt))
-            throw new IOException("Feature report LCD refusé");
+            throw new IOException("Commande de contrôle LCD refusée");
     }
 
     public void SetBrightness(int percent, bool persist = false)
@@ -117,11 +118,33 @@ public sealed class CorsairLcdScreen : IDisposable
 
     public void SendJpeg(byte[] jpeg)
     {
-        foreach (var pkt in BuildPackets(jpeg))
+        if (jpeg.Length == 0)
+            throw new ArgumentException("JPEG vide", nameof(jpeg));
+
+        const int chunkCap = PacketSize - HeaderSize;
+        ushort part = 0;
+
+        for (int offset = 0; offset < jpeg.Length; offset += chunkCap)
         {
-            int written = _dev.Write(pkt);
-            if (written != pkt.Length)
-                throw new IOException($"Écriture LCD incomplète ({written}/{pkt.Length})");
+            int len = Math.Min(chunkCap, jpeg.Length - offset);
+            byte isEnd = (offset + len >= jpeg.Length) ? (byte)1 : (byte)0;
+
+            _txPacket[0] = ImgTxReportId;
+            _txPacket[1] = 0x05;
+            _txPacket[2] = 0x40;
+            _txPacket[3] = isEnd;
+            _txPacket[4] = (byte)(part & 0xFF);
+            _txPacket[5] = (byte)((part >> 8) & 0xFF);
+            _txPacket[6] = (byte)(len & 0xFF);
+            _txPacket[7] = (byte)((len >> 8) & 0xFF);
+            Buffer.BlockCopy(jpeg, offset, _txPacket, HeaderSize, len);
+            if (len < chunkCap)
+                Array.Clear(_txPacket, HeaderSize + len, chunkCap - len);
+
+            int written = _dev.Write(_txPacket);
+            if (written != _txPacket.Length)
+                throw new IOException($"Écriture LCD incomplète ({written}/{_txPacket.Length})");
+            part++;
         }
     }
 
@@ -144,7 +167,8 @@ public sealed class CorsairLcdScreen : IDisposable
     {
         using var ms = new MemoryStream();
         using var ep = new EncoderParameters(1);
-        ep.Param[0] = new EncoderParameter(Encoder.Quality, quality);
+        using var qParam = new EncoderParameter(Encoder.Quality, quality);
+        ep.Param[0] = qParam;
         bmp.Save(ms, JpegCodec, ep);
         return ms.ToArray();
     }
@@ -173,7 +197,8 @@ public sealed class CorsairLcdScreen : IDisposable
 
     public static List<LcdFrame> LoadLcdFrames(string path, int scale, int size = 480, Action? onTick = null)
     {
-        using var img = Image.FromFile(path);
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var img = Image.FromStream(fs, useEmbeddedColorManagement: false, validateImageData: false);
         var dimension = new FrameDimension(img.FrameDimensionsList[0]);
         int frameCount = Math.Max(1, img.GetFrameCount(dimension));
         bool animated = frameCount > 1 && img.RawFormat.Equals(ImageFormat.Gif);
@@ -223,7 +248,8 @@ public sealed class CorsairLcdScreen : IDisposable
 
     public static byte[] RenderImageJpeg(string path, int scale, int size = 480)
     {
-        using var img = Image.FromFile(path);
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var img = Image.FromStream(fs, useEmbeddedColorManagement: false, validateImageData: false);
         using var composed = ComposeBitmap(img, scale, size);
         return EncodeJpeg(composed, 85);
     }

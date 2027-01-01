@@ -40,7 +40,7 @@ public static class HardwareHold
                 return false;
 
             var age = DateTime.UtcNow - File.GetLastWriteTimeUtc(AppPaths.HwHoldPath);
-            return age.TotalSeconds < 8.0;
+            return age.TotalSeconds < 15.0;
         }
         catch
         {
@@ -50,16 +50,16 @@ public static class HardwareHold
 
     public static void PublishIdle(double mtime)
     {
+        string tmp = $"{AppPaths.SyncIdlePath}.{Environment.ProcessId}.tmp";
         try
         {
             Directory.CreateDirectory(AppPaths.DataDir);
-            string tmp = AppPaths.SyncIdlePath + ".tmp";
             File.WriteAllText(tmp, mtime.ToString("R", System.Globalization.CultureInfo.InvariantCulture), Encoding.UTF8);
             File.Move(tmp, AppPaths.SyncIdlePath, overwrite: true);
         }
         catch
         {
-            // Ignore
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
         }
     }
 

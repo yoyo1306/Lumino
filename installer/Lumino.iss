@@ -1,6 +1,6 @@
 ; Installateur Windows 11 — Lumino (WinUI 3 / .NET 10 self-contained)
 #define MyAppName "Lumino"
-#define MyAppVersion "2.0.0"
+#define MyAppVersion "2.0.1"
 #define MyAppPublisher "yoyo1306"
 #define MyAppExeName "Lumino.exe"
 
@@ -38,9 +38,6 @@ Name: "desktopicon"; Description: "Créer un raccourci sur le Bureau"; GroupDesc
 Name: "autostart"; Description: "Réappliquer les couleurs et lancer le fond Corsair au démarrage de Windows"; GroupDescription: "Démarrage :"
 Name: "addtopath"; Description: "Ajouter Lumino au PATH (commandes --boot, --corsair-stop)"; GroupDescription: "Options avancées :"; Flags: unchecked
 
-[Dirs]
-Name: "{commonappdata}\Lumino"; Permissions: users-modify
-
 [Files]
 ; Fichiers publiés (Lumino.exe + runtime .NET 10 & WinUI 3 embarqués)
 Source: "..\publish\*"; DestDir: "{app}"; Excludes: "config.json,lumino.log,*.lock"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -77,8 +74,12 @@ const
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
+  ExistingExe: String;
 begin
   Result := '';
+  ExistingExe := ExpandConstant('{app}\{#MyAppExeName}');
+  if FileExists(ExistingExe) then
+    Exec(ExistingExe, '--corsair-stop', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/f /im {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 

@@ -67,6 +67,7 @@ public sealed class CorsairLinkHub : IDisposable
     };
 
     private readonly HidDevice _dev;
+    private readonly byte[] _writeBuf = new byte[BufWrite];
     private bool _disposed;
 
     public string Firmware { get; }
@@ -75,18 +76,21 @@ public sealed class CorsairLinkHub : IDisposable
 
     public CorsairLinkHub(string? path = null)
     {
-        var devs = HidDevice.Enumerate(Vid, Pid);
-        if (devs.Count == 0)
-            throw new IOException("System Hub iCUE LINK (1B1C:0C3F) introuvable");
-
-        devs.Sort((a, b) =>
+        if (path is null)
         {
-            int sa = (a.UsagePage == UsagePage && a.Usage == Usage) ? 0 : 1;
-            int sb = (b.UsagePage == UsagePage && b.Usage == Usage) ? 0 : 1;
-            return sa.CompareTo(sb);
-        });
+            var devs = HidDevice.Enumerate(Vid, Pid);
+            if (devs.Count == 0)
+                throw new IOException("System Hub iCUE LINK (1B1C:0C3F) introuvable");
 
-        path ??= devs[0].Path;
+            devs.Sort((a, b) =>
+            {
+                int sa = (a.UsagePage == UsagePage && a.Usage == Usage) ? 0 : 1;
+                int sb = (b.UsagePage == UsagePage && b.Usage == Usage) ? 0 : 1;
+                return sa.CompareTo(sb);
+            });
+            path = devs[0].Path;
+        }
+
         _dev = HidDevice.OpenPath(path);
         try
         {
@@ -104,14 +108,14 @@ public sealed class CorsairLinkHub : IDisposable
 
     private byte[] Send(byte[] cmd, byte[] data, byte[]? waitFor = null)
     {
-        var buf = new byte[BufWrite];
-        buf[0] = 0x00;
-        buf[2] = 0x01;
-        Buffer.BlockCopy(cmd, 0, buf, 3, cmd.Length);
+        Array.Clear(_writeBuf);
+        _writeBuf[0] = 0x00;
+        _writeBuf[2] = 0x01;
+        Buffer.BlockCopy(cmd, 0, _writeBuf, 3, cmd.Length);
         if (data.Length > 0)
-            Buffer.BlockCopy(data, 0, buf, 3 + cmd.Length, data.Length);
+            Buffer.BlockCopy(data, 0, _writeBuf, 3 + cmd.Length, data.Length);
 
-        int written = _dev.Write(buf);
+        int written = _dev.Write(_writeBuf);
         if (written != BufWrite)
             throw new IOException("hid_write incomplet (Hub LINK)");
 

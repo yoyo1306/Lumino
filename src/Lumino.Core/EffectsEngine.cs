@@ -135,6 +135,26 @@ public static class EffectsEngine
         if (n <= 0)
             return [];
 
+        var outColors = new RgbColor[n];
+        RenderInto(outColors, mode, t, color, brightness100, speed, state, tempC, rate);
+        return outColors;
+    }
+
+    public static void RenderInto(
+        Span<RgbColor> outColors,
+        string mode,
+        double t,
+        RgbColor color,
+        int brightness100 = 100,
+        int speed = 4,
+        EffectState? state = null,
+        double? tempC = null,
+        double? rate = null)
+    {
+        int n = outColors.Length;
+        if (n <= 0)
+            return;
+
         mode = NormalizeMode(mode);
         double cps = rate.HasValue
             ? Math.Max(0.005, rate.Value)
@@ -144,85 +164,87 @@ public static class EffectsEngine
             cps *= 0.5;
 
         RgbColor baseColor = color.Scaled(brightness100);
-        var outColors = new RgbColor[n];
 
         switch (mode)
         {
             case ModeStatic:
-                Array.Fill(outColors, baseColor);
-                return outColors;
+                outColors.Fill(baseColor);
+                return;
 
             case ModeRainbow:
             {
                 RgbColor col = HueToRgb((t * cps) % 1.0).Scaled(brightness100);
-                Array.Fill(outColors, col);
-                return outColors;
+                outColors.Fill(col);
+                return;
             }
 
             case ModeRainbowWave:
             {
-                double denom = Math.Max(1, n);
+                double invN = 1.0 / n;
+                double offset = t * cps;
                 for (int i = 0; i < n; i++)
                 {
-                    outColors[i] = HueToRgb((i / denom) + t * cps).Scaled(brightness100);
+                    outColors[i] = HueToRgb((i * invN) + offset).Scaled(brightness100);
                 }
-                return outColors;
+                return;
             }
 
             case ModeColorWave:
             {
-                double denom = Math.Max(1, n);
+                double invN = 1.0 / n;
+                double offset = t * cps;
                 for (int i = 0; i < n; i++)
                 {
-                    double w = 0.5 + 0.5 * Math.Sin(2.0 * Math.PI * ((i / denom) - t * cps));
-                    double k = 0.08 + 0.92 * Math.Pow(w, 1.5);
+                    double w = 0.5 + 0.5 * Math.Sin(2.0 * Math.PI * ((i * invN) - offset));
+                    double k = 0.08 + 0.92 * (w * Math.Sqrt(w));
                     outColors[i] = new RgbColor(
                         (byte)Math.Clamp((int)Math.Round(baseColor.R * k), 0, 255),
                         (byte)Math.Clamp((int)Math.Round(baseColor.G * k), 0, 255),
                         (byte)Math.Clamp((int)Math.Round(baseColor.B * k), 0, 255));
                 }
-                return outColors;
+                return;
             }
 
             case ModeColorPulse:
             {
-                double w = 0.5 + 0.5 * Math.Sin(2.0 * Math.PI * t * cps * 0.5);
-                double k = 0.1 + 0.9 * Math.Pow(w, 1.5);
+                double w = 0.5 + 0.5 * Math.Sin(Math.PI * t * cps);
+                double k = 0.1 + 0.9 * (w * Math.Sqrt(w));
                 var col = new RgbColor(
                     (byte)Math.Clamp((int)Math.Round(baseColor.R * k), 0, 255),
                     (byte)Math.Clamp((int)Math.Round(baseColor.G * k), 0, 255),
                     (byte)Math.Clamp((int)Math.Round(baseColor.B * k), 0, 255));
-                Array.Fill(outColors, col);
-                return outColors;
+                outColors.Fill(col);
+                return;
             }
 
             case ModeRipple:
             {
                 double p = ((t * cps) % 1.0 + 1.0) % 1.0;
-                double denom = Math.Max(1, n - 1);
+                double pHalf = p * 0.5;
+                double invDenom = n > 1 ? 1.0 / (n - 1) : 0.0;
                 for (int i = 0; i < n; i++)
                 {
-                    double d = Math.Abs((i / denom) - 0.5);
-                    double g = Math.Exp(-Math.Pow((d - p * 0.5) / 0.045, 2.0));
-                    double k = Math.Min(1.0, g);
+                    double d = n == 1 ? 0.0 : Math.Abs((i * invDenom) - 0.5);
+                    double z = (d - pHalf) / 0.045;
+                    double k = Math.Min(1.0, Math.Exp(-(z * z)));
                     outColors[i] = new RgbColor(
                         (byte)Math.Clamp((int)Math.Round(baseColor.R * k), 0, 255),
                         (byte)Math.Clamp((int)Math.Round(baseColor.G * k), 0, 255),
                         (byte)Math.Clamp((int)Math.Round(baseColor.B * k), 0, 255));
                 }
-                return outColors;
+                return;
             }
 
             case ModeTemperature:
             {
                 RgbColor col = TempColor(tempC).Scaled(brightness100);
-                Array.Fill(outColors, col);
-                return outColors;
+                outColors.Fill(col);
+                return;
             }
 
             default:
-                Array.Fill(outColors, baseColor);
-                return outColors;
+                outColors.Fill(baseColor);
+                return;
         }
     }
 }

@@ -89,6 +89,18 @@ public static class AmbiglowController
         (2, "Très brillant"),
     ];
 
+    /// <summary>
+    /// Maps a 0–100 % brightness value to one of the 3 hardware DisplayPort DDC levels:
+    /// 1–39 % -> 0 (Brillant), 40–79 % -> 1 (Plus brillant), 80–100 % -> 2 (Très brillant).
+    /// </summary>
+    public static int BrightnessLevelFromPercent(int brightness100)
+    {
+        int b = Math.Clamp(brightness100, 0, 100);
+        if (b >= 80) return 2;
+        if (b >= 40) return 1;
+        return 0;
+    }
+
     public static readonly (int Value, string Label)[] SpeedLevels =
     [
         (0, "Bas"),
@@ -147,14 +159,45 @@ public static class AmbiglowController
         if (_nv is null)
         {
             var nv = new NvApiClient();
-            nv.Initialize();
-            var gpus = nv.EnumGpus();
-            if (gpus.Length == 0)
-                throw new InvalidOperationException("GPU NVIDIA introuvable");
-            _nv = nv;
-            _gpu = gpus[0];
+            try
+            {
+                nv.Initialize();
+                var gpus = nv.EnumGpus();
+                if (gpus.Length == 0)
+                    throw new InvalidOperationException("GPU NVIDIA introuvable");
+                _nv = nv;
+                _gpu = gpus[0];
+            }
+            catch
+            {
+                nv.Dispose();
+                throw;
+            }
         }
         return (_nv, _gpu);
+    }
+
+    private static void InvalidateDisplayCache()
+    {
+        _philipsMask = 0;
+    }
+
+    private static T WithDisplayRetry<T>(Func<NvApiClient, IntPtr, uint, T> action)
+    {
+        bool hadCachedMask = _philipsMask != 0;
+        try
+        {
+            var (nv, gpu) = GetSession();
+            uint mask = GetPhilipsMask(nv, gpu);
+            return action(nv, gpu, mask);
+        }
+        catch when (hadCachedMask)
+        {
+            InvalidateDisplayCache();
+            var (nv, gpu) = GetSession();
+            uint mask = GetPhilipsMask(nv, gpu);
+            return action(nv, gpu, mask);
+        }
     }
 
     private static byte? ParseReplyValue(byte[] data, byte sub)
@@ -229,22 +272,17 @@ public static class AmbiglowController
     }
 
     public static int GetLightMode() => Held(() =>
-    {
-        var (nv, gpu) = GetSession();
-        uint mask = GetPhilipsMask(nv, gpu);
-        return ReadSub(nv, gpu, mask, SubMode)
-            ?? throw new InvalidOperationException("Lecture du mode Ambiglow impossible");
-    });
+        WithDisplayRetry((nv, gpu, mask) =>
+            ReadSub(nv, gpu, mask, SubMode)
+                ?? throw new InvalidOperationException("Lecture du mode Ambiglow impossible")));
 
     public static int SetLightMode(int value)
     {
         if (!LightModes.Any(m => m.Value == value))
             throw new ArgumentOutOfRangeException(nameof(value), "Mode Ambiglow inconnu");
 
-        return Held(() =>
+        return Held(() => WithDisplayRetry((nv, gpu, mask) =>
         {
-            var (nv, gpu) = GetSession();
-            uint mask = GetPhilipsMask(nv, gpu);
             int st = WriteSub(nv, gpu, mask, SubMode, value);
             if (st != NvApiClient.NvApiOk)
                 throw new InvalidOperationException($"Écriture du mode refusée ({st})");
@@ -253,42 +291,37 @@ public static class AmbiglowController
             if (got != value)
                 throw new InvalidOperationException($"L'écran a gardé {got}");
             return got.Value;
-        });
+        }));
     }
 
     public static int GetColor() => Held(() =>
-    {
-        var (nv, gpu) = GetSession();
-        uint mask = GetPhilipsMask(nv, gpu);
-        return ReadSub(nv, gpu, mask, SubColor)
-            ?? throw new InvalidOperationException("Lecture de la couleur Ambiglow impossible");
-    });
+        WithDisplayRetry((nv, gpu, mask) =>
+            ReadSub(nv, gpu, mask, SubColor)
+                ?? throw new InvalidOperationException("Lecture de la couleur Ambiglow impossible")));
 
     public static int SetColor(int value)
     {
         if (!Colors.Any(c => c.Value == value))
             throw new ArgumentOutOfRangeException(nameof(value), "Couleur Ambiglow inconnue");
 
-        return Held(() =>
+        return Held(() => WithDisplayRetry((nv, gpu, mask) =>
         {
-            var (nv, gpu) = GetSession();
-            uint mask = GetPhilipsMask(nv, gpu);
             int st = WriteSub(nv, gpu, mask, SubColor, value);
             if (st != NvApiClient.NvApiOk)
                 throw new InvalidOperationException($"Écriture de la couleur refusée ({st})");
             return value;
-        });
+        }));
     }
 
-    public static int SetStaticColor(int value)
+    public static int SetStaticColor(int value, int? brightnessLevel = null)
     {
         if (!Colors.Any(c => c.Value == value))
             throw new ArgumentOutOfRangeException(nameof(value), "Couleur Ambiglow inconnue");
+        if (brightnessLevel.HasValue && !BrightnessLevels.Any(b => b.Value == brightnessLevel.Value))
+            throw new ArgumentOutOfRangeException(nameof(brightnessLevel), "Luminosité Ambiglow inconnue");
 
-        return Held(() =>
+        return Held(() => WithDisplayRetry((nv, gpu, mask) =>
         {
-            var (nv, gpu) = GetSession();
-            uint mask = GetPhilipsMask(nv, gpu);
             int? mode = ReadSub(nv, gpu, mask, SubMode);
             if (mode != StaticMode)
             {
@@ -300,65 +333,101 @@ public static class AmbiglowController
             int cst = WriteSub(nv, gpu, mask, SubColor, value);
             if (cst != NvApiClient.NvApiOk)
                 throw new InvalidOperationException($"Écriture de la couleur refusée ({cst})");
+            if (brightnessLevel.HasValue)
+            {
+                Thread.Sleep(80);
+                int bst = WriteSub(nv, gpu, mask, SubBrightness, brightnessLevel.Value);
+                if (bst != NvApiClient.NvApiOk)
+                    throw new InvalidOperationException($"Écriture de la luminosité refusée ({bst})");
+            }
             return value;
-        });
+        }));
     }
 
     public static int GetBrightness() => Held(() =>
-    {
-        var (nv, gpu) = GetSession();
-        uint mask = GetPhilipsMask(nv, gpu);
-        return ReadSub(nv, gpu, mask, SubBrightness)
-            ?? throw new InvalidOperationException("Lecture de la luminosité Ambiglow impossible");
-    });
+        WithDisplayRetry((nv, gpu, mask) =>
+            ReadSub(nv, gpu, mask, SubBrightness)
+                ?? throw new InvalidOperationException("Lecture de la luminosité Ambiglow impossible")));
 
     public static int SetBrightness(int value)
     {
         if (!BrightnessLevels.Any(b => b.Value == value))
             throw new ArgumentOutOfRangeException(nameof(value), "Luminosité Ambiglow inconnue");
 
-        return Held(() =>
+        return Held(() => WithDisplayRetry((nv, gpu, mask) =>
         {
-            var (nv, gpu) = GetSession();
-            uint mask = GetPhilipsMask(nv, gpu);
             int st = WriteSub(nv, gpu, mask, SubBrightness, value);
             if (st != NvApiClient.NvApiOk)
                 throw new InvalidOperationException($"Écriture de la luminosité refusée ({st})");
             return value;
-        });
+        }));
     }
 
     public static int GetSpeed() => Held(() =>
-    {
-        var (nv, gpu) = GetSession();
-        uint mask = GetPhilipsMask(nv, gpu);
-        return ReadSub(nv, gpu, mask, SubSpeed)
-            ?? throw new InvalidOperationException("Lecture de la vitesse Ambiglow impossible");
-    });
+        WithDisplayRetry((nv, gpu, mask) =>
+            ReadSub(nv, gpu, mask, SubSpeed)
+                ?? throw new InvalidOperationException("Lecture de la vitesse Ambiglow impossible")));
 
     public static int SetSpeed(int value)
     {
         if (!SpeedLevels.Any(s => s.Value == value))
             throw new ArgumentOutOfRangeException(nameof(value), "Vitesse Ambiglow inconnue");
 
-        return Held(() =>
+        return Held(() => WithDisplayRetry((nv, gpu, mask) =>
         {
-            var (nv, gpu) = GetSession();
-            uint mask = GetPhilipsMask(nv, gpu);
             int st = WriteSub(nv, gpu, mask, SubSpeed, value);
             if (st != NvApiClient.NvApiOk)
                 throw new InvalidOperationException($"Écriture de la vitesse refusée ({st})");
             return value;
-        });
+        }));
     }
 
     public static AmbiglowOsdState ReadAllOsd()
     {
         int? mode = null, color = null, bri = null, speed = null;
-        try { mode = GetLightMode(); } catch { }
-        try { color = GetColor(); } catch { }
-        try { bri = GetBrightness(); } catch { }
-        try { speed = GetSpeed(); } catch { }
+        try
+        {
+            Held(() =>
+            {
+                var (nv, gpu) = GetSession();
+                uint mask;
+                try
+                {
+                    mask = GetPhilipsMask(nv, gpu);
+                }
+                catch
+                {
+                    InvalidateDisplayCache();
+                    return 0;
+                }
+
+                mode = ReadSub(nv, gpu, mask, SubMode);
+                if (!mode.HasValue)
+                {
+                    // Cached display mask may be stale (e.g. monitor sleep/wake): re-probe once
+                    InvalidateDisplayCache();
+                    try
+                    {
+                        mask = GetPhilipsMask(nv, gpu);
+                        mode = ReadSub(nv, gpu, mask, SubMode);
+                    }
+                    catch
+                    {
+                        return 0;
+                    }
+                }
+
+                if (mode.HasValue)
+                {
+                    color = ReadSub(nv, gpu, mask, SubColor);
+                    bri = ReadSub(nv, gpu, mask, SubBrightness);
+                    speed = ReadSub(nv, gpu, mask, SubSpeed);
+                }
+                return 0;
+            });
+        }
+        catch { }
+
         bool usb = IsUsbAvailable();
         return new AmbiglowOsdState(mode, color, bri, speed, usb);
     }
@@ -492,6 +561,8 @@ public static class AmbiglowController
 
         private byte[] ControlTransfer(byte requestType, byte request, uint addr, byte[] payload)
         {
+            ObjectDisposedException.ThrowIf(_usb == IntPtr.Zero, this);
+
             var packet = new WINUSB_SETUP_PACKET
             {
                 RequestType = requestType,
@@ -505,7 +576,7 @@ public static class AmbiglowController
             Buffer.BlockCopy(payload, 0, buf, 0, payload.Length);
 
             if (!WinUsb_ControlTransfer(_usb, packet, buf, (uint)buf.Length, out uint moved, IntPtr.Zero))
-                throw new IOException("Transfert USB Ambiglow refusé");
+                throw new IOException($"Transfert USB Ambiglow refusé (err={Marshal.GetLastWin32Error()})");
 
             var outBuf = new byte[moved];
             Buffer.BlockCopy(buf, 0, outBuf, 0, (int)moved);
@@ -527,6 +598,7 @@ public static class AmbiglowController
     private static List<(ushort Pid, string GuidText)> FindEneInterfaceGuids()
     {
         var found = new List<(ushort Pid, string GuidText)>();
+        var seen = new HashSet<(ushort Pid, string GuidText)>();
         try
         {
             using var usbKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum\USB");
@@ -557,12 +629,20 @@ public static class AmbiglowController
                     if (raw is string[] arr)
                     {
                         foreach (var g in arr)
+                        {
                             if (!string.IsNullOrWhiteSpace(g))
-                                found.Add((pid, g.Trim()));
+                            {
+                                var trimmed = g.Trim();
+                                if (seen.Add((pid, trimmed.ToUpperInvariant())))
+                                    found.Add((pid, trimmed));
+                            }
+                        }
                     }
                     else if (raw is string s && !string.IsNullOrWhiteSpace(s))
                     {
-                        found.Add((pid, s.Trim()));
+                        var trimmed = s.Trim();
+                        if (seen.Add((pid, trimmed.ToUpperInvariant())))
+                            found.Add((pid, trimmed));
                     }
                 }
             }

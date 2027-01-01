@@ -22,7 +22,7 @@ public static class LuminoController
         return false;
     }
 
-    public static void ApplyGpuDirect(RgbColor rgb, int brightness100, bool doSave = true)
+    public static void ApplyGpuDirect(RgbColor rgb, int brightness100, bool doSave = true, bool saveConfig = true)
     {
         int level = BlackwellGpu.LevelFromPercent(brightness100);
         byte sr = level <= 0 ? (byte)0 : rgb.R;
@@ -31,7 +31,7 @@ public static class LuminoController
         int hw = level <= 0 ? 1 : level;
 
         using var _ = HardwareHold.Acquire();
-        var nv = new NvApiClient();
+        using var nv = new NvApiClient();
         nv.Initialize();
         var gpus = nv.EnumGpus();
         if (gpus.Length == 0)
@@ -42,6 +42,9 @@ public static class LuminoController
             throw new InvalidOperationException($"Contrôleur LED 0x75 non détecté ({detail})");
 
         var (bval, zoneStatuses, saveStatus) = BlackwellGpu.ApplyStatic(nv, gpus[0], sr, sg, sb, hw, doSave);
+
+        if (!saveConfig)
+            return;
 
         var zonesArr = new JsonArray();
         for (int i = 0; i < zoneStatuses.Length; i++)
@@ -63,12 +66,15 @@ public static class LuminoController
         });
     }
 
-    public static void ApplyCmDirect(RgbColor rgb, int brightness100)
+    public static void ApplyCmDirect(RgbColor rgb, int brightness100, bool saveConfig = true)
     {
         var send = rgb.ScaledFloor(brightness100);
         using var _ = HardwareHold.Acquire();
         using var aura = new AsusAuraUsb();
         aura.SetCm(send.R, send.G, send.B);
+
+        if (!saveConfig)
+            return;
 
         LuminoConfig.Patch(cfg =>
         {
@@ -80,19 +86,23 @@ public static class LuminoController
         string mode,
         int speed,
         (RgbColor Color, int Brightness)? block,
-        (RgbColor Color, int Brightness)? fans)
+        (RgbColor Color, int Brightness)? fans,
+        bool saveConfig = true)
     {
         mode = EffectsEngine.NormalizeMode(mode);
         speed = Math.Clamp(speed, 1, 10);
 
-        LuminoConfig.Patch(cfg =>
+        if (saveConfig)
         {
-            cfg["effect"] = LuminoConfig.BuildEffectBlock(mode, speed);
-            if (block.HasValue)
-                cfg["corsair_last"] = LuminoConfig.BuildSavedColorBlock(block.Value.Color, block.Value.Brightness, mode, speed);
-            if (fans.HasValue)
-                cfg["corsair_fans_last"] = LuminoConfig.BuildSavedColorBlock(fans.Value.Color, fans.Value.Brightness, mode, speed);
-        });
+            LuminoConfig.Patch(cfg =>
+            {
+                cfg["effect"] = LuminoConfig.BuildEffectBlock(mode, speed);
+                if (block.HasValue)
+                    cfg["corsair_last"] = LuminoConfig.BuildSavedColorBlock(block.Value.Color, block.Value.Brightness, mode, speed);
+                if (fans.HasValue)
+                    cfg["corsair_fans_last"] = LuminoConfig.BuildSavedColorBlock(fans.Value.Color, fans.Value.Brightness, mode, speed);
+            });
+        }
 
         bool keepOk = KeepaliveWorker.EnsureRunning();
         string? liveErr = null;
@@ -148,7 +158,7 @@ public static class LuminoController
         {
             try
             {
-                ApplyGpuDirect(rgb, brightness100, doSave: true);
+                ApplyGpuDirect(rgb, brightness100, doSave: true, saveConfig: false);
                 LuminoLogger.Log($"GPU r={rgb.R} g={rgb.G} b={rgb.B} bri={brightness100}");
             }
             catch (Exception ex)
@@ -159,7 +169,7 @@ public static class LuminoController
 
             try
             {
-                ApplyCmDirect(rgb, brightness100);
+                ApplyCmDirect(rgb, brightness100, saveConfig: false);
                 LuminoLogger.Log($"AURA cm r={rgb.R} g={rgb.G} b={rgb.B} bri={brightness100}");
             }
             catch (Exception ex)
@@ -177,13 +187,28 @@ public static class LuminoController
                 }
                 else if (screenIdx.HasValue)
                 {
-                    AmbiglowController.SetStaticColor(screenIdx.Value);
-                    LuminoLogger.Log($"AMBIGLOW couleur {screenIdx.Value} {hx}");
+                    int ambiBri = AmbiglowController.BrightnessLevelFromPercent(brightness100);
+                    AmbiglowController.SetStaticColor(screenIdx.Value, ambiBri);
+                    LuminoLogger.Log($"AMBIGLOW couleur {screenIdx.Value} {hx} lum={ambiBri}");
                 }
                 else
                 {
-                    using var _ = HardwareHold.Acquire();
-                    AmbiglowController.ApplyUsbColor(rgb.R, rgb.G, rgb.B, brightness100);
+                    try
+                    {
+                        using var _ = HardwareHold.Acquire();
+                        AmbiglowController.ApplyUsbColor(rgb.R, rgb.G, rgb.B, brightness100);
+                    }
+                    catch (AmbiglowDeviceNotFoundException)
+                    {
+                        // DisplayPort-only setup with custom color: still sync the 3-level brightness tier
+                        try
+                        {
+                            int ambiBri = AmbiglowController.BrightnessLevelFromPercent(brightness100);
+                            AmbiglowController.SetBrightness(ambiBri);
+                            LuminoLogger.Log($"AMBIGLOW DisplayPort lum={ambiBri}");
+                        }
+                        catch { }
+                    }
                 }
             }
             catch (Exception ex)
@@ -197,7 +222,7 @@ public static class LuminoController
 
         try
         {
-            var (keepOk, liveErr) = ApplyCorsairConfig(mode, speed, (rgb, brightness100), (rgb, brightness100));
+            var (keepOk, liveErr) = ApplyCorsairConfig(mode, speed, (rgb, brightness100), (rgb, brightness100), saveConfig: false);
             LuminoLogger.Log($"CORSAIR {mode} v={speed} keep={keepOk}");
             if (!keepOk)
             {
@@ -242,7 +267,7 @@ public static class LuminoController
                         cfg["effect"] = LuminoConfig.BuildEffectBlock(mode, speed);
                     });
                     if (!HardwareTakenBySync(prevMode, mode))
-                        ApplyGpuDirect(rgb, brightness100, doSave: true);
+                        ApplyGpuDirect(rgb, brightness100, doSave: true, saveConfig: false);
                     else
                         KeepaliveWorker.NotifyConfigChanged();
                     return new OperationResult(true, $"GPU appliqué ({hx} à {brightness100} %)");
@@ -254,7 +279,7 @@ public static class LuminoController
                         cfg["effect"] = LuminoConfig.BuildEffectBlock(mode, speed);
                     });
                     if (!HardwareTakenBySync(prevMode, mode))
-                        ApplyCmDirect(rgb, brightness100);
+                        ApplyCmDirect(rgb, brightness100, saveConfig: false);
                     else
                         KeepaliveWorker.NotifyConfigChanged();
                     return new OperationResult(true, $"Carte mère appliquée ({hx} à {brightness100} %)");
@@ -263,8 +288,8 @@ public static class LuminoController
                 {
                     var (keepOk, liveErr) = ApplyCorsairConfig(mode, speed, block: (rgb, brightness100), fans: null);
                     if (!keepOk && liveErr is not null)
-                        return new OperationResult(false, $"Waterblock : {liveErr}");
-                    return new OperationResult(true, $"Waterblock appliqué ({hx} à {brightness100} %)");
+                        return new OperationResult(false, $"Pompe : {liveErr}");
+                    return new OperationResult(true, $"Pompe appliquée ({hx} à {brightness100} %)");
                 }
 
                 case "fans":
@@ -282,7 +307,15 @@ public static class LuminoController
         catch (Exception ex)
         {
             LuminoLogger.Log($"APPLY {key} erreur: {ex.Message}");
-            return new OperationResult(false, $"{key.ToUpperInvariant()} : {ex.Message}");
+            string label = key switch
+            {
+                "gpu" => "GPU",
+                "cm" => "Carte mère",
+                "corsair" => "Pompe",
+                "fans" => "Ventilos",
+                _ => key.ToUpperInvariant()
+            };
+            return new OperationResult(false, $"{label} : {ex.Message}");
         }
     }
 
@@ -321,10 +354,10 @@ public static class LuminoController
         bool taken = HardwareTakenBySync(prevMode, mode);
         if (!taken)
         {
-            try { ApplyGpuDirect(gpuRgb, 0, doSave: true); LuminoLogger.Log("OFF gpu"); }
+            try { ApplyGpuDirect(gpuRgb, 0, doSave: true, saveConfig: false); LuminoLogger.Log("OFF gpu"); }
             catch (Exception ex) { LuminoLogger.Log($"OFF gpu erreur: {ex.Message}"); errors.Add($"GPU : {ex.Message}"); }
 
-            try { ApplyCmDirect(cmRgb, 0); LuminoLogger.Log("OFF cm"); }
+            try { ApplyCmDirect(cmRgb, 0, saveConfig: false); LuminoLogger.Log("OFF cm"); }
             catch (Exception ex) { LuminoLogger.Log($"OFF cm erreur: {ex.Message}"); errors.Add($"Carte mère : {ex.Message}"); }
 
             try { AmbiglowController.SetLightMode(0); LuminoLogger.Log("OFF ambiglow"); }
@@ -337,7 +370,7 @@ public static class LuminoController
 
         try
         {
-            var (keepOk, liveErr) = ApplyCorsairConfig(mode, speed, (corsairRgb, 0), (fansRgb, 0));
+            var (keepOk, liveErr) = ApplyCorsairConfig(mode, speed, (corsairRgb, 0), (fansRgb, 0), saveConfig: false);
             LuminoLogger.Log("OFF corsair");
             if (!keepOk)
                 errors.Add(liveErr is not null ? $"Corsair : {liveErr}" : "Corsair : fond non démarré");

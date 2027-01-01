@@ -8,13 +8,12 @@ namespace Lumino.Core.Hardware;
 /// Provides internal GPU I2C Ex (Gigabyte RTX 5080 Blackwell), DDC I2C Ex (Philips Evnia Ambiglow),
 /// GPU enumeration, thermal sensor readout, and connected display IDs.
 /// </summary>
-public sealed unsafe class NvApiClient
+public sealed unsafe class NvApiClient : IDisposable
 {
     public const int NvApiOk = 0;
 
     private const uint QInit = 0x0150E828;
     private const uint QEnumGpus = 0xE5AC921F;
-    private const uint QGetPci = 0x2DDFB66E;
     private const uint QI2CWriteEx = 0x283AC65A;
     private const uint QI2CReadEx = 0x4D7B0709;
     private const uint QGetFullName = 0xCEEE8E9F;
@@ -91,11 +90,11 @@ public sealed unsafe class NvApiClient
         public uint Flags;
     }
 
-    private readonly IntPtr _dll;
+    private IntPtr _dll;
+    private bool _disposed;
     private readonly QueryInterfaceDelegate _qif;
     private readonly InitDelegate _initFn;
     private readonly EnumPhysicalGpusDelegate _enumGpusFn;
-    private readonly GetPciIdentifiersDelegate _pciFn;
     private readonly I2CExDelegate _i2cWriteFn;
     private readonly I2CExDelegate _i2cReadFn;
     private readonly GetFullNameDelegate? _nameFn;
@@ -107,17 +106,52 @@ public sealed unsafe class NvApiClient
         if (!NativeLibrary.TryLoad(dllName, out _dll))
             throw new InvalidOperationException($"Impossible de charger {dllName}");
 
-        IntPtr qifAddr = NativeLibrary.GetExport(_dll, "nvapi_QueryInterface");
-        _qif = Marshal.GetDelegateForFunctionPointer<QueryInterfaceDelegate>(qifAddr);
+        try
+        {
+            IntPtr qifAddr = NativeLibrary.GetExport(_dll, "nvapi_QueryInterface");
+            _qif = Marshal.GetDelegateForFunctionPointer<QueryInterfaceDelegate>(qifAddr);
 
-        _initFn = QueryRequired<InitDelegate>(QInit);
-        _enumGpusFn = QueryRequired<EnumPhysicalGpusDelegate>(QEnumGpus);
-        _pciFn = QueryRequired<GetPciIdentifiersDelegate>(QGetPci);
-        _i2cWriteFn = QueryRequired<I2CExDelegate>(QI2CWriteEx);
-        _i2cReadFn = QueryRequired<I2CExDelegate>(QI2CReadEx);
-        _nameFn = QueryOptional<GetFullNameDelegate>(QGetFullName);
-        _thermalFn = QueryOptional<GetThermalSettingsDelegate>(QGetThermal);
-        _displaysFn = QueryOptional<GetConnectedDisplayIdsDelegate>(QGetConnectedDisplays);
+            _initFn = QueryRequired<InitDelegate>(QInit);
+            _enumGpusFn = QueryRequired<EnumPhysicalGpusDelegate>(QEnumGpus);
+            _i2cWriteFn = QueryRequired<I2CExDelegate>(QI2CWriteEx);
+            _i2cReadFn = QueryRequired<I2CExDelegate>(QI2CReadEx);
+            _nameFn = QueryOptional<GetFullNameDelegate>(QGetFullName);
+            _thermalFn = QueryOptional<GetThermalSettingsDelegate>(QGetThermal);
+            _displaysFn = QueryOptional<GetConnectedDisplayIdsDelegate>(QGetConnectedDisplays);
+        }
+        catch
+        {
+            NativeLibrary.Free(_dll);
+            _dll = IntPtr.Zero;
+            throw;
+        }
+    }
+
+    public static int? TryReadFirstGpuTemp()
+    {
+        try
+        {
+            using var nv = new NvApiClient();
+            nv.Initialize();
+            var gpus = nv.EnumGpus();
+            return gpus.Length > 0 ? nv.GetGpuTemp(gpus[0]) : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+        _disposed = true;
+        if (_dll != IntPtr.Zero)
+        {
+            NativeLibrary.Free(_dll);
+            _dll = IntPtr.Zero;
+        }
     }
 
     private T QueryRequired<T>(uint qid) where T : Delegate
@@ -315,8 +349,9 @@ public sealed unsafe class NvApiClient
                 ? _i2cReadFn(gpu, ref info, ref unknown)
                 : _i2cWriteFn(gpu, ref info, ref unknown);
 
-            var outData = new byte[(int)info.Size];
-            Buffer.BlockCopy(buf, 0, outData, 0, outData.Length);
+            int copyLen = Math.Clamp((int)info.Size, 0, buf.Length);
+            var outData = new byte[copyLen];
+            Buffer.BlockCopy(buf, 0, outData, 0, copyLen);
             return (st, outData);
         }
     }

@@ -1,5 +1,30 @@
 # Changelog — Lumino
 
+## v2.0.1 — Correctifs de fiabilité, mémoire et performances
+
+### Corrections critiques
+- **HID Overlapped I/O (`HidDevice`)** : épinglage mémoire (`fixed` + `NativeOverlapped*`) pendant toute la durée des transferts asynchrones `ReadFile`/`WriteFile` + utilisation de `CancelIoEx`, éliminant tout risque de corruption mémoire lors d'un cycle GC, et réutilisation de l'événement noyau `ManualResetEvent` et des tampons I/O.
+- **Configuration multi-processus (`LuminoConfig`)** : verrou inter-processus (`Mutex`), lecture avec `FileShare.ReadWrite | FileShare.Delete`, réessais sur accès concurrent et nettoyage des fichiers `.tmp`, évitant toute perte de configuration si l'UI et le worker écrivent/lisent en même temps.
+- **Ambiglow au démarrage (`BootRunner`)** : prise en charge du DisplayPort DDC (extinction et couleurs prédéfinies) avant repli USB ENE, supprimant les erreurs répétées au boot sans câble USB ; suppression de l'attente de 5 s après le dernier essai échoué.
+- **Sûreté multi-thread (`KeepaliveWorker`)** : `ConcurrentDictionary` pour les compteurs d'erreurs, champs `volatile`, libération propre de `NvApiClient`, séparation sonde thermique NVIDIA vs sonde I2C `0x75` (température LCD fonctionnelle même si le bus I2C est occupé), et vérification du nom de processus avant arrêt par PID.
+- **Ambiglow DisplayPort DDC (`AmbiglowController`)** : invalidation automatique et redécouverte de l'écran après veille/déconnexion, lecture OSD groupée en un seul verrou matériel (latence réduite ×4 en l'absence d'écran), déduplication des interfaces WinUSB.
+- **ASUS Aura (`AsusAuraUsb`)** : délai d'établissement de 20 ms au passage en mode direct sur `SetCmColors` et bornage de la taille du paquet statique.
+
+### Optimisations & Améliorations
+- **Réduction massive des écritures SSD et du CPU en arrière-plan (`KeepaliveWorker`)** :
+  - Heartbeat `corsair_keepalive.lock` limité à 1 écriture / 2 s (au lieu de ~66/s pendant un GIF).
+  - Cache de `config.json` par horodatage + réveil instantané via Named Pipe `RELOAD` (zéro relecture/parsing JSON inutile).
+  - Écriture de `sync_idle.txt` uniquement lors d'un changement d'état (au lieu de 4×/s en permanence).
+  - Cadencement exact sur le délai de la frame GIF suivante et backoff non bloquant en cas d'erreur Hub LINK.
+- **Streaming LCD zéro-allocation (`CorsairLcdScreen`)** : réutilisation du paquet HID 1024 o dans `SendJpeg`, fermeture correcte de `EncoderParameter`, et ouverture des médias en `FileShare.ReadWrite | FileShare.Delete` (ne verrouille plus les fichiers dans `lcd_media`).
+- **Interface WinUI 3 plus fluide, légère et 100 % française (`MainWindow`)** :
+  - Barre d'aperçu animée sans allocation (`SolidColorBrush` mutés sur place + `EffectsEngine.RenderInto`), courbe de luminosité perceptuelle (teintes fidèles même à 10 %) et arrêt automatique du timer en mode statique/température ou dans les Options.
+  - Sondage keepalive asynchrone, annulation des aperçus LCD obsolètes par compteur de génération, libération des frames BGRA en quittant l'onglet LCD (~22 Mo économisés), et validation débondée des curseurs LCD (souris + clavier).
+  - Synchronisation automatique des 3 paliers de luminosité Ambiglow DisplayPort depuis « Tout » et au démarrage (`0 %` Désactivé, `1–39 %` Brillant, `40–79 %` Plus brillant, `80–100 %` Très brillant).
+  - Interface 100 % française et épurée : suppression des badges anglais (`ON`/`OFF`/`OSD`), renommage en `Pompe`, suppression des sous-titres descriptifs sous les titres et du nom de fichier sous l'aperçu LCD (déplacé en infobulle).
+  - Température GPU réelle affichée dans l'aperçu Température et LCD, bouton « Effacer » pour le journal avec rotation automatique à 512 Ko, et raccourci `Ctrl+S` / `Ctrl+Entrée` pour appliquer.
+- **Installateur (`Lumino.iss`)** : arrêt propre via `--corsair-stop` avant mise à jour et suppression du dossier inutile `ProgramData\Lumino`.
+
 ## v2.0.0 — Modernisation Windows 11 (WinUI 3 / .NET 10)
 
 ### Nouveautés & Architecture

@@ -152,14 +152,14 @@ public sealed class AsusAuraUsb : IDisposable
     {
         var fixedCh = Channels.FirstOrDefault(c => c.Kind == "fixed")
             ?? throw new InvalidOperationException("Pas de LEDs fixes Aura détectées");
-        int n = fixedCh.LedCount;
+        int n = Math.Clamp(fixedCh.LedCount, 1, 20);
 
         SendGen1();
         Thread.Sleep(20);
         SendEffect(0, ModeStatic);
         Thread.Sleep(20);
 
-        int mask = (1 << n) - 1;
+        int mask = n >= 16 ? 0xFFFF : ((1 << n) - 1);
         var pkt = new byte[4 + n * 3];
         pkt[0] = CmdEffectColor;
         pkt[1] = (byte)((mask >> 8) & 0xFF);
@@ -193,6 +193,7 @@ public sealed class AsusAuraUsb : IDisposable
         if (!_directFixed)
         {
             SendEffect(ch.EffectIndex, ModeDirect);
+            Thread.Sleep(20);
             _directFixed = true;
         }
         SendDirect(ch.DirectIndex, cols);

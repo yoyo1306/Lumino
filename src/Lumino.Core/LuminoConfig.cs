@@ -46,22 +46,112 @@ public static class LuminoConfig
         WriteIndented = true
     };
 
-    public static JsonObject LoadRaw()
+    private static T WithConfigLock<T>(Func<T> action)
     {
         lock (FileSync)
+        {
+            using var mutex = new Mutex(initiallyOwned: false, BuildInfo.ConfigMutexName);
+            bool acquired = false;
+            try
+            {
+                try
+                {
+                    acquired = mutex.WaitOne(3000);
+                }
+                catch (AbandonedMutexException)
+                {
+                    acquired = true;
+                }
+
+                return action();
+            }
+            finally
+            {
+                if (acquired)
+                {
+                    try { mutex.ReleaseMutex(); } catch { }
+                }
+            }
+        }
+    }
+
+    private static string? ReadConfigTextWithRetry(out bool exists, out bool ioFailed)
+    {
+        exists = false;
+        ioFailed = false;
+
+        for (int attempt = 0; attempt < 5; attempt++)
         {
             try
             {
                 if (!File.Exists(AppPaths.ConfigPath))
+                {
+                    exists = false;
+                    ioFailed = false;
+                    return null;
+                }
+
+                exists = true;
+                using var fs = new FileStream(
+                    AppPaths.ConfigPath,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete);
+                using var reader = new StreamReader(fs, System.Text.Encoding.UTF8);
+                ioFailed = false;
+                return reader.ReadToEnd();
+            }
+            catch (FileNotFoundException)
+            {
+                exists = false;
+                ioFailed = false;
+                return null;
+            }
+            catch (IOException)
+            {
+                ioFailed = true;
+                if (attempt < 4)
+                    Thread.Sleep(25);
+            }
+            catch
+            {
+                ioFailed = true;
+                return null;
+            }
+        }
+
+        return null;
+    }
+
+    public static JsonObject LoadRaw()
+    {
+        return WithConfigLock(() =>
+        {
+            try
+            {
+                string? text = ReadConfigTextWithRetry(out _, out _);
+                if (string.IsNullOrWhiteSpace(text))
                     return new JsonObject();
 
-                string text = File.ReadAllText(AppPaths.ConfigPath);
                 return JsonNode.Parse(text) as JsonObject ?? new JsonObject();
             }
             catch
             {
                 return new JsonObject();
             }
+        });
+    }
+
+    public static (long LastWriteTicks, long Length) GetConfigStamp()
+    {
+        try
+        {
+            var fi = new FileInfo(AppPaths.ConfigPath);
+            return fi.Exists ? (fi.LastWriteTimeUtc.Ticks, fi.Length) : (0, 0);
+        }
+        catch
+        {
+            return (0, 0);
         }
     }
 
@@ -96,17 +186,69 @@ public static class LuminoConfig
 
     public static void Patch(Action<JsonObject> mutator)
     {
-        lock (FileSync)
+        WithConfigLock(() =>
         {
             Directory.CreateDirectory(AppPaths.DataDir);
-            JsonObject data = LoadRaw();
+            string? text = ReadConfigTextWithRetry(out bool exists, out bool ioFailed);
+            if (exists && ioFailed)
+                throw new IOException("Impossible de lire config.json (fichier verrouillé)");
+
+            JsonObject data;
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                data = new JsonObject();
+            }
+            else
+            {
+                try
+                {
+                    data = JsonNode.Parse(text) as JsonObject ?? new JsonObject();
+                }
+                catch
+                {
+                    data = new JsonObject();
+                }
+            }
+
             mutator(data);
 
             string json = data.ToJsonString(WriteOptions);
             string tmp = $"{AppPaths.ConfigPath}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
-            File.WriteAllText(tmp, json);
-            File.Move(tmp, AppPaths.ConfigPath, overwrite: true);
-        }
+            try
+            {
+                File.WriteAllText(tmp, json, System.Text.Encoding.UTF8);
+
+                for (int attempt = 0; attempt < 6; attempt++)
+                {
+                    try
+                    {
+                        File.Move(tmp, AppPaths.ConfigPath, overwrite: true);
+                        return 0;
+                    }
+                    catch (IOException) when (attempt < 5)
+                    {
+                        Thread.Sleep(25);
+                    }
+                    catch (UnauthorizedAccessException) when (attempt < 5)
+                    {
+                        Thread.Sleep(25);
+                    }
+                }
+
+                File.Move(tmp, AppPaths.ConfigPath, overwrite: true);
+                return 0;
+            }
+            catch
+            {
+                try
+                {
+                    if (File.Exists(tmp))
+                        File.Delete(tmp);
+                }
+                catch { }
+                throw;
+            }
+        });
     }
 
     public static string GetString(JsonObject obj, string key, string fallback = "")

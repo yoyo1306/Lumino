@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO.Pipes;
@@ -61,7 +62,9 @@ public static class KeepaliveWorker
         try
         {
             using var proc = Process.GetProcessById(pid);
-            return !proc.HasExited;
+            if (proc.HasExited)
+                return false;
+            return proc.ProcessName.StartsWith("Lumino", StringComparison.OrdinalIgnoreCase);
         }
         catch
         {
@@ -308,6 +311,40 @@ public static class KeepaliveWorker
         catch { }
     }
 
+    private sealed class SetupCache
+    {
+        private readonly object _sync = new();
+        private (long Ticks, long Length) _lastStamp = (-1, -1);
+        private double _lastCheckTime = -10.0;
+        private KeepaliveSetup? _cached;
+        private int _reloadRequested = 1;
+
+        public void RequestReload() => Interlocked.Exchange(ref _reloadRequested, 1);
+
+        public KeepaliveSetup? Get(double nowSeconds)
+        {
+            bool forced = Interlocked.Exchange(ref _reloadRequested, 0) != 0;
+            lock (_sync)
+            {
+                if (!forced && _cached is not null && (nowSeconds - _lastCheckTime) < 0.25)
+                    return _cached;
+
+                _lastCheckTime = nowSeconds;
+                var stamp = LuminoConfig.GetConfigStamp();
+                if (!forced && stamp == _lastStamp && _cached is not null)
+                    return _cached;
+
+                var fresh = ReadSetup();
+                if (fresh is not null)
+                {
+                    _cached = fresh;
+                    _lastStamp = stamp;
+                }
+                return _cached;
+            }
+        }
+    }
+
     public static int RunLoop(double staticIntervalSeconds = 1.5)
     {
         using var mutex = new Mutex(initiallyOwned: true, BuildInfo.KeepaliveMutexName, out bool createdNew);
@@ -320,8 +357,9 @@ public static class KeepaliveWorker
 
         using var stopCts = new CancellationTokenSource();
         using var wakeEvent = new AutoResetEvent(false);
+        var setupCache = new SetupCache();
 
-        var pipeThread = new Thread(() => PipeServerLoop(stopCts, wakeEvent))
+        var pipeThread = new Thread(() => PipeServerLoop(stopCts, wakeEvent, setupCache))
         {
             IsBackground = true,
             Name = "KeepalivePipe"
@@ -329,46 +367,63 @@ public static class KeepaliveWorker
         pipeThread.Start();
 
         var clock = Stopwatch.StartNew();
-        var sync = new DeviceSync(clock);
+        var sync = new DeviceSync(clock, setupCache);
         var lcdFeed = new LcdFeed();
         sync.Start();
 
         CorsairLinkHub? hub = null;
         List<LinkLedSpan> spans = [];
         var fxState = new EffectState();
-        KeepaliveSetup? lastSetup = null;
         string? lastStaticSig = null;
         int lastTempRounded = -999;
         int errCount = 0;
         double lastPushTime = -10.0;
+        double lastHeartbeatTime = 0.0;
+        double lastStopCheckTime = -10.0;
+        double nextHubRetryTime = 0.0;
 
         try
         {
             while (!stopCts.IsCancellationRequested)
             {
-                if (File.Exists(AppPaths.StopFlagPath))
+                double t = clock.Elapsed.TotalSeconds;
+
+                if ((t - lastStopCheckTime) >= 0.25)
                 {
-                    LuminoLogger.Log("KEEP corsair arret demande");
-                    break;
+                    lastStopCheckTime = t;
+                    if (File.Exists(AppPaths.StopFlagPath))
+                    {
+                        LuminoLogger.Log("KEEP corsair arret demande");
+                        break;
+                    }
                 }
 
-                WriteHeartbeat();
-                var setup = ReadSetup() ?? lastSetup;
-                if (setup is not null)
-                    lastSetup = setup;
+                if ((t - lastHeartbeatTime) >= 2.0)
+                {
+                    WriteHeartbeat();
+                    lastHeartbeatTime = t;
+                }
 
-                double t = clock.Elapsed.TotalSeconds;
+                var setup = setupCache.Get(t);
 
                 if (setup is not null)
                 {
                     // Service LCD screen (GIF / static image / GPU temperature)
-                    lcdFeed.Service(setup.LcdTemp, setup.LcdImage, sync.GetTemp(), setup.LcdBrightness, WriteHeartbeat);
+                    lcdFeed.Service(setup.LcdTemp, setup.LcdImage, sync.GetTemp(), setup.LcdBrightness, () =>
+                    {
+                        double nowH = clock.Elapsed.TotalSeconds;
+                        if ((nowH - lastHeartbeatTime) >= 2.0)
+                        {
+                            WriteHeartbeat();
+                            lastHeartbeatTime = nowH;
+                        }
+                    });
 
                     // Service ASUS Aura motherboard sync on main loop (keeps USB serialized)
                     sync.ServiceCm(setup, t);
 
-                    // Service Corsair iCUE LINK Hub
-                    if (setup.Corsair is not null || setup.Fans is not null)
+                    // Service Corsair iCUE LINK Hub (non-blocking retry backoff so LCD GIF stays smooth)
+                    if ((setup.Corsair is not null || setup.Fans is not null) && t >= nextHubRetryTime)
                     {
                         bool isDynamic = setup.Mode != EffectsEngine.ModeStatic;
                         bool needPush = isDynamic || (t - lastPushTime) >= staticIntervalSeconds;
@@ -430,19 +485,18 @@ public static class KeepaliveWorker
                                 try { hub?.Dispose(); } catch { }
                                 hub = null;
                                 spans = [];
-                                wakeEvent.WaitOne(1000);
-                                continue;
+                                nextHubRetryTime = clock.Elapsed.TotalSeconds + 1.0;
                             }
                         }
                     }
                 }
 
-                // Choose responsive sleep depending on whether animations/GIFs are active
+                // Choose responsive, frame-paced sleep depending on whether animations/GIFs are active
                 int waitMs = 250;
                 if (setup is not null)
                 {
                     if (lcdFeed.IsAnimatedGif)
-                        waitMs = 15;
+                        waitMs = lcdFeed.GetNextWaitMs();
                     else if (setup.Mode != EffectsEngine.ModeStatic)
                         waitMs = 40;
                 }
@@ -464,7 +518,7 @@ public static class KeepaliveWorker
         return 0;
     }
 
-    private static void PipeServerLoop(CancellationTokenSource stopCts, AutoResetEvent wakeEvent)
+    private static void PipeServerLoop(CancellationTokenSource stopCts, AutoResetEvent wakeEvent, SetupCache setupCache)
     {
         var security = HardwareHold.CreateAuthenticatedUserPipeSecurity();
         while (!stopCts.IsCancellationRequested)
@@ -494,6 +548,7 @@ public static class KeepaliveWorker
                 }
                 if (cmd == "RELOAD")
                 {
+                    setupCache.RequestReload();
                     wakeEvent.Set();
                 }
             }
@@ -514,6 +569,7 @@ public static class KeepaliveWorker
     private sealed class DeviceSync
     {
         private readonly Stopwatch _clock;
+        private readonly SetupCache _setupCache;
         private readonly CancellationTokenSource _cts = new();
         private readonly Thread _thread;
         private readonly object _tempLock = new();
@@ -522,25 +578,27 @@ public static class KeepaliveWorker
 
         private NvApiClient? _nv;
         private IntPtr _gpuHandle;
-        private bool _gpuActive;
+        private bool _gpuProbed;
+        private volatile bool _gpuActive;
         private bool _gpuLit = true;
         private string? _gpuWaveKey;
 
         private AsusAuraUsb? _aura;
-        private bool _cmActive;
+        private volatile bool _cmActive;
         private bool _cmLit = true;
         private bool _cmStrips;
 
         private AmbiglowController.EvniaUsbSession? _screen;
-        private bool _screenActive;
+        private volatile bool _screenActive;
         private bool _screenLit = true;
 
-        private KeepaliveSetup? _lastSnap;
-        private readonly Dictionary<string, int> _errCounts = new();
+        private double _lastPublishedIdleMtime = -1;
+        private readonly ConcurrentDictionary<string, int> _errCounts = new();
 
-        public DeviceSync(Stopwatch clock)
+        public DeviceSync(Stopwatch clock, SetupCache setupCache)
         {
             _clock = clock;
+            _setupCache = setupCache;
             _thread = new Thread(Run) { IsBackground = true, Name = "lumino-sync" };
         }
 
@@ -554,7 +612,7 @@ public static class KeepaliveWorker
 
             try
             {
-                var snap = ReadSetup() ?? _lastSnap;
+                var snap = ReadSetup();
                 if (snap is not null)
                 {
                     if (_gpuActive) RestoreGpu(snap);
@@ -568,9 +626,20 @@ public static class KeepaliveWorker
             }
             finally
             {
+                CloseNv();
                 CloseAura();
                 CloseScreen();
+                _cts.Dispose();
             }
+        }
+
+        private void CloseNv()
+        {
+            try { _nv?.Dispose(); } catch { }
+            _nv = null;
+            _gpuHandle = IntPtr.Zero;
+            _gpuProbed = false;
+            _gpuWaveKey = null;
         }
 
         public double? GetTemp()
@@ -601,19 +670,14 @@ public static class KeepaliveWorker
 
         private void Cycle()
         {
-            var snap = ReadSetup();
-            if (snap is not null)
-                _lastSnap = snap;
-            else
-                snap = _lastSnap;
-
+            double t = _clock.Elapsed.TotalSeconds;
+            var snap = _setupCache.Get(t);
             if (snap is null)
             {
                 Thread.Sleep(250);
                 return;
             }
 
-            double t = _clock.Elapsed.TotalSeconds;
             bool needTemp = snap.LcdTemp || snap.Mode == EffectsEngine.ModeTemperature;
             if (needTemp)
                 RefreshTemp(t);
@@ -633,13 +697,24 @@ public static class KeepaliveWorker
                 }
 
                 if (!_gpuActive && !_cmActive && !_screenActive)
-                    HardwareHold.PublishIdle(LuminoConfig.GetConfigMtimeUnix());
+                {
+                    double mtime = LuminoConfig.GetConfigMtimeUnix();
+                    if (Math.Abs(mtime - _lastPublishedIdleMtime) > 0.0005)
+                    {
+                        HardwareHold.PublishIdle(mtime);
+                        _lastPublishedIdleMtime = mtime;
+                    }
+                }
 
                 Thread.Sleep(250);
                 return;
             }
 
-            HardwareHold.ClearIdle();
+            if (_lastPublishedIdleMtime >= 0)
+            {
+                HardwareHold.ClearIdle();
+                _lastPublishedIdleMtime = -1;
+            }
 
             if (!HardwareHold.IsHeld())
             {
@@ -690,16 +765,13 @@ public static class KeepaliveWorker
             }
             catch (Exception ex)
             {
-                int count = _errCounts.GetValueOrDefault(label) + 1;
-                _errCounts[label] = count;
+                int count = _errCounts.AddOrUpdate(label, 1, (_, prev) => prev + 1);
                 if (count == 1 || count % 15 == 0)
                     LuminoLogger.Log($"KEEP sync {label}: {ex.Message}");
 
                 if (label == "gpu")
                 {
-                    _nv = null;
-                    _gpuHandle = IntPtr.Zero;
-                    _gpuWaveKey = null;
+                    CloseNv();
                 }
                 else if (label == "cm")
                 {
@@ -720,7 +792,7 @@ public static class KeepaliveWorker
 
             try
             {
-                EnsureNv();
+                EnsureNvHandle();
                 int? temp = _nv!.GetGpuTemp(_gpuHandle);
                 if (temp.HasValue)
                     SetTemp(temp.Value);
@@ -728,31 +800,47 @@ public static class KeepaliveWorker
             }
             catch (Exception ex)
             {
-                int count = _errCounts.GetValueOrDefault("temp") + 1;
-                _errCounts["temp"] = count;
+                int count = _errCounts.AddOrUpdate("temp", 1, (_, prev) => prev + 1);
                 if (count == 1 || count % 15 == 0)
                     LuminoLogger.Log($"KEEP sync sonde: {ex.Message}");
+                CloseNv();
             }
         }
 
-        private void EnsureNv()
+        private void EnsureNvHandle()
         {
             if (_nv is not null && _gpuHandle != IntPtr.Zero)
                 return;
 
             var nv = new NvApiClient();
-            nv.Initialize();
-            var gpus = nv.EnumGpus();
-            if (gpus.Length == 0)
-                throw new InvalidOperationException("Aucun GPU NVIDIA");
+            try
+            {
+                nv.Initialize();
+                var gpus = nv.EnumGpus();
+                if (gpus.Length == 0)
+                    throw new InvalidOperationException("Aucun GPU NVIDIA");
 
-            IntPtr h = gpus[0];
-            var (ok, detail) = BlackwellGpu.Probe(nv, h, port: 1);
+                _nv = nv;
+                _gpuHandle = gpus[0];
+                _gpuProbed = false;
+            }
+            catch
+            {
+                nv.Dispose();
+                throw;
+            }
+        }
+
+        private void EnsureNv()
+        {
+            EnsureNvHandle();
+            if (_gpuProbed)
+                return;
+
+            var (ok, detail) = BlackwellGpu.Probe(_nv!, _gpuHandle, port: 1);
             if (!ok)
                 throw new InvalidOperationException($"Sonde 0x75 KO ({detail})");
-
-            _nv = nv;
-            _gpuHandle = h;
+            _gpuProbed = true;
         }
 
         private bool PushGpu(KeepaliveSetup snap, double t, double? temp)
@@ -962,6 +1050,9 @@ public static class KeepaliveWorker
         private int? _lastTemp;
         private int? _lastBrightness;
         private string? _cachedImageKey;
+        private string? _lastCheckedPath;
+        private int _lastCheckedScale;
+        private double _lastFileCheckTime = -10.0;
         private List<LcdFrame>? _frames;
         private int _frameIndex;
         private double _nextFrameTime;
@@ -970,6 +1061,15 @@ public static class KeepaliveWorker
         private bool _inSoftwareMode;
 
         public bool IsAnimatedGif => _frames is { Count: > 1 };
+
+        public int GetNextWaitMs()
+        {
+            if (!IsAnimatedGif)
+                return 250;
+            double now = Environment.TickCount64 / 1000.0;
+            double remainingMs = (_nextFrameTime - now) * 1000.0;
+            return Math.Clamp((int)Math.Ceiling(remainingMs), 5, 50);
+        }
 
         public void Close()
         {
@@ -1071,28 +1171,41 @@ public static class KeepaliveWorker
 
         private void ServiceImage(LcdImageSpec image, int brightness, Action heartbeat)
         {
-            if (!File.Exists(image.Path))
-            {
-                _errCount++;
-                if (_errCount == 1 || _errCount % 15 == 0)
-                    LuminoLogger.Log($"KEEP lcd image absente: {image.Path}");
-                return;
-            }
+            double now = Environment.TickCount64 / 1000.0;
+            bool needFileCheck = _frames is null
+                || !string.Equals(_lastCheckedPath, image.Path, StringComparison.OrdinalIgnoreCase)
+                || _lastCheckedScale != image.Scale
+                || (now - _lastFileCheckTime) >= 1.0;
 
             try
             {
-                long mtime = File.GetLastWriteTimeUtc(image.Path).Ticks;
-                string key = $"{image.Path}|{image.Scale}|{mtime}";
-
-                if (_cachedImageKey != key || _frames is null)
+                if (needFileCheck)
                 {
-                    _frames = CorsairLcdScreen.LoadLcdFrames(image.Path, image.Scale, 480, heartbeat);
-                    _cachedImageKey = key;
-                    _frameIndex = 0;
-                    _nextFrameTime = 0;
-                    _staticImageSent = false;
-                    if (_frames.Count > 1)
-                        LuminoLogger.Log($"KEEP lcd gif n={_frames.Count}");
+                    _lastFileCheckTime = now;
+                    _lastCheckedPath = image.Path;
+                    _lastCheckedScale = image.Scale;
+
+                    if (!File.Exists(image.Path))
+                    {
+                        _errCount++;
+                        if (_errCount == 1 || _errCount % 15 == 0)
+                            LuminoLogger.Log($"KEEP lcd image absente: {image.Path}");
+                        return;
+                    }
+
+                    long mtime = File.GetLastWriteTimeUtc(image.Path).Ticks;
+                    string key = $"{image.Path}|{image.Scale}|{mtime}";
+
+                    if (_cachedImageKey != key || _frames is null)
+                    {
+                        _frames = CorsairLcdScreen.LoadLcdFrames(image.Path, image.Scale, 480, heartbeat);
+                        _cachedImageKey = key;
+                        _frameIndex = 0;
+                        _nextFrameTime = 0;
+                        _staticImageSent = false;
+                        if (_frames.Count > 1)
+                            LuminoLogger.Log($"KEEP lcd gif n={_frames.Count}");
+                    }
                 }
 
                 bool justOpened = false;
@@ -1107,7 +1220,7 @@ public static class KeepaliveWorker
 
                 bool briChanged = ApplyBrightnessIfChanged(brightness);
 
-                if (_frames.Count == 1)
+                if (_frames!.Count == 1)
                 {
                     if (justOpened || briChanged || !_staticImageSent)
                     {
@@ -1117,7 +1230,6 @@ public static class KeepaliveWorker
                 }
                 else
                 {
-                    double now = Environment.TickCount64 / 1000.0;
                     if (justOpened || briChanged || now >= _nextFrameTime)
                     {
                         var frame = _frames[_frameIndex];
